@@ -1,0 +1,536 @@
+---
+description: Database schema, ORM patterns, and data access layer implementation for job entities
+globs: ["**/repositories/**", "**/models/**", "**/*repository*.py", "**/*entity*.py"]
+---
+
+# Repository Layer - Data Access Patterns
+
+> **Related Files:**
+> - ⬆️ Architecture: [Overview](01-architecture-overview.mdc)
+> - ➡️ Next Layer: [Job Manager](03-job-manager.mdc)
+> - 🔧 Operations: [Testing](08-testing.mdc#repository-tests)
+
+## Purpose
+
+The Repository Layer abstracts all database operations for job entities. It provides:
+- Clean separation between data access and business logic
+- Consistent query interface
+- Easy testing with mocked repositories
+
+## Database Schema
+
+### Jobs Table
+
+```sql
+CREATE TABLE IF NOT EXISTS jobs (
+    id              UUID PRIMARY KEY         NOT NULL DEFAULT uuid_generate_v4(),
+    parent_id       UUID                     ,
+    status          VARCHAR(255)              NOT NULL,
+    type            VARCHAR(255)              NOT NULL,
+    sqs_message_id  VARCHAR(255)             ,
+    error           TEXT                     ,
+    input           TEXT                     ,
+    output          TEXT                     ,
+    
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMP WITH TIME ZONE,
+    deleted_at      TIMESTAMP WITH TIME ZONE,
+    
+    FOREIGN KEY (parent_id) REFERENCES jobs(id) ON DELETE CASCADE
+);
+
+-- Performance indexes
+CREATE INDEX idx_jobs_status ON jobs(status) WHERE deleted_at IS NULL;
+CREATE INDEX idx_jobs_type ON jobs(type) WHERE deleted_at IS NULL;
+CREATE INDEX idx_jobs_parent_id ON jobs(parent_id) WHERE deleted_at IS NULL;
+CREATE INDEX idx_jobs_created_at ON jobs(created_at DESC) WHERE deleted_at IS NULL;
+CREATE INDEX idx_jobs_status_type ON jobs(status, type) WHERE deleted_at IS NULL;
+```
+
+### Field Descriptions
+
+| Field | Type | Purpose | Example |
+|-------|------|---------|---------|
+| `id` | UUID | Unique job identifier | `a1b2c3d4-...` |
+| `parent_id` | UUID | Parent job for hierarchies | `e5f6g7h8-...` |
+| `status` | VARCHAR | Current job state | `pending`, `running`, `success` |
+| `type` | VARCHAR | Job classification | `email_notification` |
+| `sqs_message_id` | VARCHAR | Message queue reference | `msg-12345` |
+| `error` | TEXT | Error message if failed | `Connection timeout` |
+| `input` | TEXT | Job parameters (JSON) | `{"email": "..."}` |
+| `output` | TEXT | Result data (JSON) | `{"sent": true}` |
+| `created_at` | TIMESTAMP | Job creation time | `2024-01-15 10:30:00Z` |
+| `updated_at` | TIMESTAMP | Last status update | `2024-01-15 10:31:23Z` |
+| `deleted_at` | TIMESTAMP | Soft delete (NULL = active) | `NULL` |
+
+## Entity Model
+
+### Python (SQLAlchemy)
+
+```python
+# models/job_entity.py
+from sqlalchemy import Column, String, Text, DateTime, ForeignKey
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import declarative_base
+from datetime import datetime
+import uuid
+
+Base = declarative_base()
+
+class JobTable(Base):
+    __tablename__ = "jobs"
+    
+    id = Column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    parent_id = Column(PG_UUID(as_uuid=True), ForeignKey("jobs.id"), nullable=True)
+    status = Column(String(255), nullable=False, index=True)
+    type = Column(String(255), nullable=False, index=True)
+    sqs_message_id = Column(String(255), nullable=True)
+    error = Column(Text, nullable=True)
+    input = Column(Text, nullable=True)
+    output = Column(Text, nullable=True)
+    
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, nullable=True, onupdate=datetime.utcnow)
+    deleted_at = Column(DateTime, nullable=True)
+```
+
+### Domain Entity (Data Class)
+
+```python
+# models/job_entity.py
+from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID, uuid4
+from typing import Optional
+
+@dataclass
+class JobEntity:
+    """Domain model for Job (decoupled from ORM)"""
+    id: UUID
+    type: str  # JobType enum value
+    status: str  # JobStatus enum value
+    parent_id: Optional[UUID] = None
+    input: Optional[str] = None
+    output: Optional[str] = None
+    error: Optional[str] = None
+    sqs_message_id: Optional[str] = None
+    created_at: datetime = None
+    updated_at: Optional[datetime] = None
+    
+    def __post_init__(self):
+        if not self.id:
+            self.id = uuid4()
+        if not self.created_at:
+            self.created_at = datetime.utcnow()
+```
+
+## Job Types
+
+```python
+# models/job_type.py
+from enum import Enum
+
+class JobType(str, Enum):
+    """Extensible job type enumeration"""
+    EMAIL_NOTIFICATION = "email_notification"
+    DATA_PROCESSING = "data_processing"
+    REPORT_GENERATION = "report_generation"
+    FILE_UPLOAD = "file_upload"
+    
+    def __str__(self):
+        return self.value
+    
+    @classmethod
+    def from_string(cls, value: str) -> "JobType":
+        return cls(value.lower())
+```
+
+## Job Status
+
+```python
+# models/job_status.py
+from enum import Enum
+
+class JobStatus(str, Enum):
+    """Job lifecycle states"""
+    PENDING = "pending"      # Created, waiting for worker
+    RUNNING = "running"      # Currently being processed
+    SUCCESS = "success"      # Completed successfully
+    FAILED = "failed"        # Failed with error
+    CANCELLED = "cancelled"  # Cancelled by user
+    
+    def __str__(self):
+        return self.value
+    
+    @classmethod
+    def from_string(cls, value: str) -> "JobStatus":
+        return cls(value.lower())
+    
+    def is_terminal(self) -> bool:
+        """Check if status is final (cannot transition)"""
+        return self in (JobStatus.SUCCESS, JobStatus.FAILED, JobStatus.CANCELLED)
+    
+    def can_cancel(self) -> bool:
+        """Check if job can be cancelled"""
+        return self in (JobStatus.PENDING, JobStatus.RUNNING)
+```
+
+## Repository Interface
+
+### Core Operations
+
+```python
+# repository/job_repository.py
+from sqlalchemy.orm import Session
+from typing import Optional, List
+from uuid import UUID
+
+class JobRepository:
+    """Data access layer for Job entities"""
+    
+    def __init__(self, session: Session):
+        self.session = session
+    
+    def insert(self, entity: JobEntity) -> Optional[JobEntity]:
+        """Create new job record"""
+        
+    def update(
+        self,
+        job_id: UUID,
+        status: Optional[JobStatus] = None,
+        error: Optional[str] = None,
+        output: Optional[str] = None,
+        sqs_message_id: Optional[str] = None,
+    ) -> None:
+        """Update job fields"""
+    
+    def find_by_id(self, job_id: UUID) -> Optional[JobEntity]:
+        """Get job by ID (excludes soft-deleted)"""
+    
+    def find_by_ids(self, job_ids: List[UUID]) -> List[JobEntity]:
+        """Batch get jobs by IDs"""
+    
+    def count_by_parent_id(self, parent_id: UUID) -> int:
+        """Count child jobs"""
+    
+    def count_by_parent_and_status(
+        self,
+        parent_id: UUID,
+        status: JobStatus
+    ) -> int:
+        """Count child jobs with specific status"""
+    
+    def find_by_parent_id(
+        self,
+        parent_id: UUID,
+        limit: int,
+        offset: int
+    ) -> List[JobEntity]:
+        """Paginated child jobs"""
+    
+    def last_by_type(self, job_type: JobType) -> Optional[JobEntity]:
+        """Most recent job of type"""
+    
+    def last_by_type_and_status(
+        self,
+        job_type: JobType,
+        status: JobStatus
+    ) -> Optional[JobEntity]:
+        """Most recent job of type with status"""
+```
+
+### Implementation
+
+```python
+from sqlalchemy import and_, desc
+
+class JobRepository:
+    def __init__(self, session: Session):
+        self.session = session
+    
+    def insert(self, entity: JobEntity) -> Optional[JobEntity]:
+        job = JobTable(
+            id=entity.id,
+            parent_id=entity.parent_id,
+            status=entity.status.value if isinstance(entity.status, JobStatus) else entity.status,
+            type=entity.type.value if isinstance(entity.type, JobType) else entity.type,
+            input=entity.input,
+            created_at=entity.created_at,
+        )
+        self.session.add(job)
+        self.session.commit()
+        self.session.refresh(job)
+        return self._to_entity(job)
+    
+    def update(
+        self,
+        job_id: UUID,
+        status: Optional[JobStatus] = None,
+        error: Optional[str] = None,
+        output: Optional[str] = None,
+        sqs_message_id: Optional[str] = None,
+    ):
+        job = self.session.query(JobTable).filter(JobTable.id == job_id).first()
+        if not job:
+            return
+        
+        if status is not None:
+            job.status = status.value if isinstance(status, JobStatus) else status
+        if error is not None:
+            job.error = error
+        if output is not None:
+            job.output = output
+        if sqs_message_id is not None:
+            job.sqs_message_id = sqs_message_id
+        
+        job.updated_at = datetime.utcnow()
+        self.session.commit()
+    
+    def find_by_id(self, job_id: UUID) -> Optional[JobEntity]:
+        job = self.session.query(JobTable).filter(
+            and_(
+                JobTable.id == job_id,
+                JobTable.deleted_at.is_(None)
+            )
+        ).first()
+        return self._to_entity(job) if job else None
+    
+    def find_by_ids(self, job_ids: List[UUID]) -> List[JobEntity]:
+        if not job_ids:
+            return []
+        
+        jobs = self.session.query(JobTable).filter(
+            and_(
+                JobTable.id.in_(job_ids),
+                JobTable.deleted_at.is_(None)
+            )
+        ).all()
+        return [self._to_entity(job) for job in jobs]
+    
+    def count_by_parent_id(self, parent_id: UUID) -> int:
+        return self.session.query(JobTable).filter(
+            and_(
+                JobTable.parent_id == parent_id,
+                JobTable.deleted_at.is_(None)
+            )
+        ).count()
+    
+    def count_by_parent_and_status(self, parent_id: UUID, status: JobStatus) -> int:
+        return self.session.query(JobTable).filter(
+            and_(
+                JobTable.parent_id == parent_id,
+                JobTable.status == (status.value if isinstance(status, JobStatus) else status),
+                JobTable.deleted_at.is_(None)
+            )
+        ).count()
+    
+    def find_by_parent_id(
+        self,
+        parent_id: UUID,
+        limit: int,
+        offset: int
+    ) -> List[JobEntity]:
+        jobs = self.session.query(JobTable).filter(
+            and_(
+                JobTable.parent_id == parent_id,
+                JobTable.deleted_at.is_(None)
+            )
+        ).order_by(desc(JobTable.created_at)).limit(limit).offset(offset).all()
+        return [self._to_entity(job) for job in jobs]
+    
+    def last_by_type(self, job_type: JobType) -> Optional[JobEntity]:
+        job = self.session.query(JobTable).filter(
+            and_(
+                JobTable.type == (job_type.value if isinstance(job_type, JobType) else job_type),
+                JobTable.deleted_at.is_(None)
+            )
+        ).order_by(desc(JobTable.created_at)).first()
+        return self._to_entity(job) if job else None
+    
+    def last_by_type_and_status(
+        self,
+        job_type: JobType,
+        status: JobStatus
+    ) -> Optional[JobEntity]:
+        job = self.session.query(JobTable).filter(
+            and_(
+                JobTable.type == (job_type.value if isinstance(job_type, JobType) else job_type),
+                JobTable.status == (status.value if isinstance(status, JobStatus) else status),
+                JobTable.deleted_at.is_(None)
+            )
+        ).order_by(desc(JobTable.created_at)).first()
+        return self._to_entity(job) if job else None
+    
+    def _to_entity(self, job: JobTable) -> JobEntity:
+        """Convert ORM model to domain entity"""
+        return JobEntity(
+            id=job.id,
+            type=job.type,
+            status=job.status,
+            parent_id=job.parent_id,
+            input=job.input,
+            output=job.output,
+            error=job.error,
+            sqs_message_id=job.sqs_message_id,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+        )
+```
+
+## Performance Optimization
+
+### Indexes
+
+```sql
+-- Status queries (most common)
+CREATE INDEX idx_jobs_status ON jobs(status) WHERE deleted_at IS NULL;
+
+-- Type-based queries
+CREATE INDEX idx_jobs_type ON jobs(type) WHERE deleted_at IS NULL;
+
+-- Hierarchical queries
+CREATE INDEX idx_jobs_parent_id ON jobs(parent_id) WHERE deleted_at IS NULL;
+
+-- Time-based queries
+CREATE INDEX idx_jobs_created_at ON jobs(created_at DESC) WHERE deleted_at IS NULL;
+
+-- Composite for common query patterns
+CREATE INDEX idx_jobs_status_type ON jobs(status, type) WHERE deleted_at IS NULL;
+
+-- Parent status aggregation
+CREATE INDEX idx_jobs_parent_status ON jobs(parent_id, status) WHERE deleted_at IS NULL;
+```
+
+### Connection Pooling
+
+```python
+from sqlalchemy import create_engine
+from sqlalchemy.pool import QueuePool
+
+engine = create_engine(
+    "postgresql://user:pass@localhost/db",
+    poolclass=QueuePool,
+    pool_size=20,        # Max connections
+    max_overflow=10,     # Additional connections under load
+    pool_timeout=30,     # Wait time for connection
+    pool_recycle=3600,   # Recycle connections after 1 hour
+    echo=False,          # Set True for SQL logging
+)
+```
+
+### Batch Operations
+
+```python
+def find_jobs_by_statuses(self, statuses: List[JobStatus], limit: int = 100) -> List[JobEntity]:
+    """Efficiently query multiple statuses"""
+    status_values = [s.value for s in statuses]
+    jobs = self.session.query(JobTable).filter(
+        and_(
+            JobTable.status.in_(status_values),
+            JobTable.deleted_at.is_(None)
+        )
+    ).limit(limit).all()
+    return [self._to_entity(job) for job in jobs]
+```
+
+## Testing Patterns
+
+### Repository Mock
+
+```python
+from unittest.mock import Mock
+
+def create_mock_repository() -> JobRepository:
+    """Create mock repository for testing"""
+    mock_repo = Mock(spec=JobRepository)
+    
+    # Default behaviors
+    mock_repo.insert.return_value = JobEntity(
+        id=uuid4(),
+        type=JobType.EMAIL_NOTIFICATION,
+        status=JobStatus.PENDING,
+    )
+    mock_repo.find_by_id.return_value = None
+    mock_repo.count_by_parent_id.return_value = 0
+    
+    return mock_repo
+```
+
+### Integration Test
+
+```python
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+@pytest.fixture
+def test_db():
+    """Create test database"""
+    engine = create_engine("postgresql://test:test@localhost/test_db")
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    session = Session()
+    yield session
+    session.close()
+    Base.metadata.drop_all(engine)
+
+def test_insert_and_find(test_db):
+    repo = JobRepository(test_db)
+    
+    # Insert
+    entity = JobEntity(
+        id=uuid4(),
+        type=JobType.EMAIL_NOTIFICATION,
+        status=JobStatus.PENDING,
+    )
+    saved = repo.insert(entity)
+    
+    # Find
+    found = repo.find_by_id(saved.id)
+    assert found is not None
+    assert found.type == JobType.EMAIL_NOTIFICATION
+    assert found.status == JobStatus.PENDING
+```
+
+🔗 **See also**: [Testing Guide - Repository Tests](08-testing.mdc#repository-tests)
+
+## Common Queries
+
+### Find Stuck Jobs
+
+```python
+def find_stuck_jobs(self, minutes: int = 10) -> List[JobEntity]:
+    """Find jobs stuck in RUNNING for too long"""
+    threshold = datetime.utcnow() - timedelta(minutes=minutes)
+    jobs = self.session.query(JobTable).filter(
+        and_(
+            JobTable.status == JobStatus.RUNNING.value,
+            JobTable.updated_at < threshold,
+            JobTable.deleted_at.is_(None)
+        )
+    ).all()
+    return [self._to_entity(job) for job in jobs]
+```
+
+### Find Jobs Needing Retry
+
+```python
+def find_failed_jobs_for_retry(self, hours: int = 24, limit: int = 100) -> List[JobEntity]:
+    """Find failed jobs within time window for retry"""
+    since = datetime.utcnow() - timedelta(hours=hours)
+    jobs = self.session.query(JobTable).filter(
+        and_(
+            JobTable.status == JobStatus.FAILED.value,
+            JobTable.created_at >= since,
+            JobTable.deleted_at.is_(None)
+        )
+    ).limit(limit).all()
+    return [self._to_entity(job) for job in jobs]
+```
+
+## Next Steps
+
+- **Implement business logic**: [Job Manager](03-job-manager.mdc)
+- **Add locking**: [Redis Locking](07-redis-locking.mdc)
+- **Write tests**: [Testing Guide](08-testing.mdc)
+

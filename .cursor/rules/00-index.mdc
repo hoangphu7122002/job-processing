@@ -1,0 +1,129 @@
+---
+description: Navigation index and quick reference guide for all architecture documentation
+globs: ["**/*.py", "**/*.md"]
+---
+
+# Job Processing Architecture - Navigation Index
+
+> **Main Entry Point**: See [`../.cursorrules`](../.cursorrules) for the primary Cursor rules file with key patterns and quick reference.
+
+## 📚 Documentation Structure
+
+This directory contains modular cursor rules for implementing a distributed job processing system. Each file focuses on a specific architectural layer.
+
+**Note**: The main `.cursorrules` file in the project root provides a quick reference and key patterns. These detailed files provide comprehensive implementation guidance.
+
+### Quick Navigation
+
+| File | Purpose | When to Use |
+|------|---------|-------------|
+| [01-architecture-overview.mdc](01-architecture-overview.mdc) | System design, flow diagrams, principles | Starting new implementation or understanding system |
+| [02-repository-layer.mdc](02-repository-layer.mdc) | Database schema, ORM patterns, queries | Building data access layer |
+| [03-job-manager.mdc](03-job-manager.mdc) | Business logic, job lifecycle, coordination | Implementing job orchestration |
+| [04-message-queue.mdc](04-message-queue.mdc) | Producer/Consumer, SQS/RabbitMQ patterns | Setting up async communication |
+| [05-job-processor.mdc](05-job-processor.mdc) | Worker execution, exactly-once processing | Creating job processors |
+| [06-api-controller.mdc](06-api-controller.mdc) | REST endpoints, request/response patterns | Building API layer |
+| [07-redis-locking.mdc](07-redis-locking.mdc) | Distributed locks, concurrency control | Handling concurrent operations |
+| [08-testing.mdc](08-testing.mdc) | Unit/integration tests, test patterns | Writing tests |
+| [09-config-deployment.mdc](09-config-deployment.mdc) | Configuration, Docker, K8s deployment | Deploying to production |
+| [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc) | Production patterns from real workers | Advanced implementation |
+
+## 🎯 Implementation Roadmap
+
+### Phase 1: Foundation (Read these first)
+1. [Architecture Overview](01-architecture-overview.mdc) - Understand the system
+2. [Repository Layer](02-repository-layer.mdc) - Set up database
+3. [Job Manager](03-job-manager.mdc) - Core business logic
+
+### Phase 2: Async Processing
+4. [Message Queue](04-message-queue.mdc) - Producer/Consumer setup
+5. [Job Processor](05-job-processor.mdc) - Worker implementation
+6. [Redis Locking](07-redis-locking.mdc) - Concurrency patterns
+
+### Phase 3: API & Production
+7. [API Controller](06-api-controller.mdc) - REST endpoints
+8. [Testing](08-testing.mdc) - Test coverage
+9. [Config & Deployment](09-config-deployment.mdc) - Production ready
+10. [Advanced Worker Patterns](10-advanced-worker-patterns.mdc) - Production best practices
+
+## 🔄 Common Workflows
+
+### Creating a New Job Type
+1. Add enum in [Repository Layer](02-repository-layer.mdc#job-types)
+2. Create payload in [Message Queue](04-message-queue.mdc#job-payloads)
+3. Implement processor in [Job Processor](05-job-processor.mdc#creating-processor)
+4. Add endpoint in [API Controller](06-api-controller.mdc#endpoints)
+5. Write tests in [Testing](08-testing.mdc#processor-tests)
+
+### Debugging Job Issues
+1. Check status flow in [Job Manager](03-job-manager.mdc#status-transitions)
+2. Verify locking in [Redis Locking](07-redis-locking.mdc#troubleshooting)
+3. Review processor logic in [Job Processor](05-job-processor.mdc#error-handling)
+4. Check queue configuration in [Message Queue](04-message-queue.mdc#configuration)
+
+### Scaling Considerations
+1. Database indexes: [Repository Layer](02-repository-layer.mdc#performance)
+2. Worker parallelism: [Job Processor](05-job-processor.mdc#scaling)
+3. Redis clustering: [Redis Locking](07-redis-locking.mdc#high-availability)
+4. Queue sharding: [Message Queue](04-message-queue.mdc#scaling)
+
+## 🏗️ Architecture at a Glance
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    API Layer (06)                       │
+│  POST /jobs, GET /jobs/{id}, POST /jobs/{id}/cancel   │
+└────────────────────┬────────────────────────────────────┘
+                     │
+┌────────────────────▼────────────────────────────────────┐
+│               Job Manager (03) + Redis (07)             │
+│  createJob(), updateStatus(), cancelJob(), canRun()    │
+└────────┬───────────────────────────────────────┬────────┘
+         │                                       │
+┌────────▼────────┐                    ┌────────▼────────┐
+│  Repository (02)│                    │ Message Queue (04)│
+│  PostgreSQL DB  │                    │  SQS/RabbitMQ   │
+└─────────────────┘                    └────────┬────────┘
+                                                │
+                                       ┌────────▼────────┐
+                                       │ Job Processor (05)│
+                                       │  Worker Execution│
+                                       └─────────────────┘
+```
+
+## 📖 Reading Guide
+
+### For Backend Engineers
+Start with: [Architecture Overview](01-architecture-overview.mdc) → [Repository Layer](02-repository-layer.mdc) → [Job Manager](03-job-manager.mdc)
+
+### For DevOps Engineers
+Start with: [Architecture Overview](01-architecture-overview.mdc) → [Config & Deployment](09-config-deployment.mdc) → [Redis Locking](07-redis-locking.mdc)
+
+### For QA Engineers
+Start with: [Architecture Overview](01-architecture-overview.mdc) → [Testing](08-testing.mdc)
+
+### For New Job Type Implementation
+Read in order: [Job Processor](05-job-processor.mdc) → [Message Queue](04-message-queue.mdc) → [API Controller](06-api-controller.mdc) → [Testing](08-testing.mdc)
+
+## 🔗 External References
+
+- Original Kotlin implementation: [`app/module-job/`](../../app/module-job/)
+- Python implementation guide: [`ARCHITECTURE-JOB-PROCESSING-PYTHON.mdc`](../../ARCHITECTURE-JOB-PROCESSING-PYTHON.mdc)
+
+## 📝 Document Conventions
+
+- **Code blocks** with `python` tag are copy-paste ready
+- **⚠️ Warning** indicates common pitfalls
+- **💡 Tip** provides optimization advice
+- **🔗 See also** links to related sections
+- **Example** sections show real-world usage
+
+## 🤝 Contributing
+
+When updating these rules:
+1. Keep each file focused on one concern
+2. Add cross-references to related files
+3. Include practical code examples
+4. Document trade-offs and alternatives
+5. Update this index when adding new files
+

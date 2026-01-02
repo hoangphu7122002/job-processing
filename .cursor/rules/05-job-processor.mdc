@@ -1,0 +1,568 @@
+---
+description: Worker execution patterns, exactly-once processing, and job processor implementation with deduplication
+globs: ["**/processors/**", "**/*processor*.py", "**/queue/base_processor.py"]
+---
+
+# Job Processor - Worker Execution Patterns
+
+> **Related Files:**
+> - ⬆️ Previous: [Message Queue](04-message-queue.mdc)
+> - ➡️ Next: [API Controller](06-api-controller.mdc)
+> - 🔧 Dependencies: [Job Manager](03-job-manager.mdc) | [Redis Locking](07-redis-locking.mdc)
+
+## Purpose
+
+Job Processor executes business logic for specific job types with:
+- **Exactly-once processing** via Redis deduplication
+- **Status management** through Job Manager
+- **Error handling** and retry logic
+- **Cancellation support**
+
+## Base Processor Pattern
+
+```python
+# queue/base_processor.py
+from abc import ABC, abstractmethod
+import redis
+import json
+import logging
+from typing import Type
+
+logger = logging.getLogger(__name__)
+
+class BaseJobProcessor(ABC):
+    """Abstract base for job processors with exactly-once semantics"""
+    
+    def __init__(
+        self,
+        kind: str,
+        redis_client: redis.Redis,
+        namespace: str = "job",
+        max_job_duration: int = 60,
+    ):
+        """
+        Args:
+            kind: Payload type this processor handles
+            redis_client: Redis for deduplication
+            namespace: Redis namespace for keys
+            max_job_duration: Max processing time (seconds) for lock TTL
+        """
+        self.kind = kind
+        self.redis = redis_client
+        self.namespace = namespace
+        self.max_job_duration = max_job_duration
+    
+    async def process_message(self, message: dict) -> bool:
+        """
+        Process SQS message with exactly-once guarantee
+        
+        Steps:
+        1. Extract and validate message kind
+        2. Check Redis deduplication lock
+        3. Parse payload
+        4. Call abstract process_payload()
+        
+        Returns:
+            True if processed (or already processed), False on error
+        """
+        try:
+            # Parse message body
+            body = json.loads(message["Body"])
+            message_kind = body.get("kind")
+            
+            # Check if this processor handles this message
+            if message_kind != self.kind:
+                return False
+            
+            # Exactly-once check using Redis
+            message_id = message["MessageId"]
+            lock_key = f"{self.namespace}:message:{message_id}"
+            
+            # Try to acquire lock with TTL
+            if not self.redis.set(
+                lock_key,
+                "processing",
+                nx=True,  # Only set if not exists
+                ex=self.max_job_duration  # TTL
+            ):
+                # Already processed or processing
+                logger.info(f"Message {message_id} already processed, skipping")
+                return True
+            
+            # Process the payload
+            logger.info(f"Processing {self.kind} message: {message_id}")
+            return await self.process_payload(body)
+            
+        except Exception as e:
+            logger.error(f"Error processing message: {e}", exc_info=True)
+            return False
+    
+    @abstractmethod
+    async def process_payload(self, payload: dict) -> bool:
+        """
+        Implement business logic here
+        
+        Args:
+            payload: Deserialized message body
+        
+        Returns:
+            True if successful, False otherwise
+        """
+        pass
+```
+
+## Concrete Processor Example
+
+```python
+# processors/email_processor.py
+from uuid import UUID
+import aiosmtplib
+from email.message import EmailMessage
+
+class EmailNotificationProcessor(BaseJobProcessor):
+    """Processes email notification jobs"""
+    
+    def __init__(
+        self,
+        redis_client: redis.Redis,
+        job_manager: JobManager,
+        smtp_host: str,
+        smtp_port: int,
+    ):
+        super().__init__(
+            kind="email_notification",
+            redis_client=redis_client,
+            max_job_duration=120,  # 2 minutes for email
+        )
+        self.job_manager = job_manager
+        self.smtp_host = smtp_host
+        self.smtp_port = smtp_port
+    
+    async def process_payload(self, payload: dict) -> bool:
+        """Send email notification"""
+        job_id = UUID(payload["job_id"])
+        email_to = payload["email"]
+        subject = payload["subject"]
+        body = payload["body"]
+        
+        # Step 1: Check if job can run
+        if not self.job_manager.can_run(job_id):
+            logger.warning(f"Job {job_id} is not in PENDING state")
+            return True  # Already handled/cancelled
+        
+        # Step 2: Check if cancelled
+        if self.job_manager.is_cancelled(job_id):
+            logger.info(f"Job {job_id} was cancelled")
+            return True
+        
+        try:
+            # Step 3: Update to RUNNING
+            self.job_manager.update_job_status(job_id, JobStatus.RUNNING)
+            
+            # Step 4: Execute business logic
+            await self._send_email(email_to, subject, body)
+            
+            # Step 5: Update to SUCCESS
+            self.job_manager.update_job_status(job_id, JobStatus.SUCCESS)
+            logger.info(f"Email sent successfully for job {job_id}")
+            return True
+            
+        except Exception as e:
+            # Step 6: Handle failure
+            logger.error(f"Failed to send email for job {job_id}: {e}")
+            self.job_manager.update_job_status(job_id, JobStatus.FAILED)
+            return False
+    
+    async def _send_email(self, to: str, subject: str, body: str):
+        """Send email via SMTP"""
+        message = EmailMessage()
+        message["From"] = "noreply@example.com"
+        message["To"] = to
+        message["Subject"] = subject
+        message.set_content(body)
+        
+        async with aiosmtplib.SMTP(hostname=self.smtp_host, port=self.smtp_port) as smtp:
+            await smtp.send_message(message)
+```
+
+## Advanced Patterns
+
+### Long-Running Jobs with Progress Updates
+
+```python
+class DataProcessingProcessor(BaseJobProcessor):
+    def __init__(self, redis_client, job_manager, max_job_duration=3600):
+        super().__init__(
+            kind="data_processing",
+            redis_client=redis_client,
+            max_job_duration=max_job_duration,  # 1 hour for large data
+        )
+        self.job_manager = job_manager
+    
+    async def process_payload(self, payload: dict) -> bool:
+        job_id = UUID(payload["job_id"])
+        items = payload["items"]  # List of items to process
+        
+        if not self.job_manager.can_run(job_id):
+            return True
+        
+        try:
+            self.job_manager.update_job_status(job_id, JobStatus.RUNNING)
+            
+            total = len(items)
+            for i, item in enumerate(items):
+                # Check cancellation periodically
+                if self.job_manager.is_cancelled(job_id):
+                    logger.info(f"Job {job_id} cancelled at {i}/{total}")
+                    return True
+                
+                # Process item
+                await self._process_item(item)
+                
+                # Update progress every 10%
+                if (i + 1) % (total // 10) == 0:
+                    progress = ((i + 1) / total) * 100
+                    logger.info(f"Job {job_id} progress: {progress:.0f}%")
+                    # Could store progress in job.output as JSON
+            
+            self.job_manager.update_job_status(job_id, JobStatus.SUCCESS)
+            return True
+            
+        except Exception as e:
+            logger.error(f"Data processing failed: {e}")
+            self.job_manager.update_job_status(job_id, JobStatus.FAILED)
+            return False
+```
+
+### Parent-Child Job Coordination
+
+```python
+class ReportGenerationProcessor(BaseJobProcessor):
+    """Parent job that spawns child jobs"""
+    
+    async def process_payload(self, payload: dict) -> bool:
+        parent_job_id = UUID(payload["job_id"])
+        report_sections = payload["sections"]
+        
+        if not self.job_manager.can_run(parent_job_id):
+            return True
+        
+        try:
+            self.job_manager.update_job_status(parent_job_id, JobStatus.RUNNING)
+            
+            # Create child jobs for each section
+            child_jobs = []
+            for section in report_sections:
+                child_job = self.job_manager.create_new_job(
+                    job_type=JobType.REPORT_SECTION,
+                    status=JobStatus.PENDING,
+                    input_data=json.dumps(section),
+                    parent_id=parent_job_id,
+                )
+                child_jobs.append(child_job)
+                
+                # Queue child job
+                await self.job_producer.send(
+                    ReportSectionPayload(
+                        job_id=child_job.id,
+                        section_data=section,
+                    )
+                )
+            
+            logger.info(f"Created {len(child_jobs)} child jobs for {parent_job_id}")
+            
+            # Parent status will be updated automatically by child updates
+            return True
+            
+        except Exception as e:
+            logger.error(f"Failed to create child jobs: {e}")
+            self.job_manager.update_job_status(parent_job_id, JobStatus.FAILED)
+            return False
+```
+
+### Idempotent Operations
+
+```python
+class FileUploadProcessor(BaseJobProcessor):
+    """Demonstrates idempotent processing"""
+    
+    async def process_payload(self, payload: dict) -> bool:
+        job_id = UUID(payload["job_id"])
+        file_path = payload["file_path"]
+        s3_bucket = payload["bucket"]
+        s3_key = payload["key"]
+        
+        if not self.job_manager.can_run(job_id):
+            return True
+        
+        try:
+            self.job_manager.update_job_status(job_id, JobStatus.RUNNING)
+            
+            # Check if already uploaded (idempotency)
+            if await self._file_exists_in_s3(s3_bucket, s3_key):
+                logger.info(f"File {s3_key} already uploaded, skipping")
+                self.job_manager.update_job_status(job_id, JobStatus.SUCCESS)
+                return True
+            
+            # Upload file
+            await self._upload_to_s3(file_path, s3_bucket, s3_key)
+            
+            self.job_manager.update_job_status(job_id, JobStatus.SUCCESS)
+            return True
+            
+        except Exception as e:
+            logger.error(f"Upload failed: {e}")
+            self.job_manager.update_job_status(job_id, JobStatus.FAILED)
+            return False
+```
+
+## Error Handling
+
+### Retry with Exponential Backoff
+
+```python
+from tenacity import retry, stop_after_attempt, wait_exponential
+
+class RetryableProcessor(BaseJobProcessor):
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=10),
+        reraise=True
+    )
+    async def _call_external_api(self, url: str) -> dict:
+        """Auto-retry transient failures"""
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=10) as response:
+                response.raise_for_status()
+                return await response.json()
+    
+    async def process_payload(self, payload: dict) -> bool:
+        job_id = UUID(payload["job_id"])
+        
+        try:
+            self.job_manager.update_job_status(job_id, JobStatus.RUNNING)
+            
+            # Will retry automatically on failure
+            data = await self._call_external_api(payload["url"])
+            
+            # Process data
+            result = await self._process_data(data)
+            
+            self.job_manager.update_job_status(job_id, JobStatus.SUCCESS)
+            return True
+            
+        except Exception as e:
+            logger.error(f"Failed after retries: {e}")
+            self.job_manager.update_job_status(job_id, JobStatus.FAILED)
+            return False
+```
+
+### Circuit Breaker Pattern
+
+```python
+from pybreaker import CircuitBreaker
+
+class ResilientProcessor(BaseJobProcessor):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        
+        # Circuit breaker for external service
+        self.breaker = CircuitBreaker(
+            fail_max=5,          # Open after 5 failures
+            timeout_duration=60,  # Stay open for 60s
+        )
+    
+    async def process_payload(self, payload: dict) -> bool:
+        job_id = UUID(payload["job_id"])
+        
+        try:
+            self.job_manager.update_job_status(job_id, JobStatus.RUNNING)
+            
+            # Call protected by circuit breaker
+            data = await self.breaker.call_async(
+                self._call_external_service,
+                payload["url"]
+            )
+            
+            self.job_manager.update_job_status(job_id, JobStatus.SUCCESS)
+            return True
+            
+        except CircuitBreakerError:
+            # Service is down, fail fast
+            logger.error("Circuit breaker open, service unavailable")
+            self.job_manager.update_job_status(job_id, JobStatus.FAILED)
+            return False
+        except Exception as e:
+            logger.error(f"Processing failed: {e}")
+            self.job_manager.update_job_status(job_id, JobStatus.FAILED)
+            return False
+```
+
+## Testing
+
+### Unit Test
+
+```python
+import pytest
+from unittest.mock import Mock, AsyncMock
+
+@pytest.mark.asyncio
+async def test_email_processor():
+    # Arrange
+    mock_redis = Mock(spec=redis.Redis)
+    mock_redis.set.return_value = True  # Lock acquired
+    
+    mock_job_manager = Mock(spec=JobManager)
+    mock_job_manager.can_run.return_value = True
+    mock_job_manager.is_cancelled.return_value = False
+    
+    processor = EmailNotificationProcessor(
+        redis_client=mock_redis,
+        job_manager=mock_job_manager,
+        smtp_host="localhost",
+        smtp_port=1025,
+    )
+    
+    # Mock email sending
+    processor._send_email = AsyncMock()
+    
+    # Act
+    message = {
+        "MessageId": "msg-123",
+        "Body": json.dumps({
+            "kind": "email_notification",
+            "job_id": str(uuid4()),
+            "email": "test@example.com",
+            "subject": "Test",
+            "body": "Body",
+        })
+    }
+    
+    result = await processor.process_message(message)
+    
+    # Assert
+    assert result == True
+    assert mock_job_manager.update_job_status.call_count == 2  # RUNNING, SUCCESS
+    assert processor._send_email.called
+```
+
+### Integration Test
+
+```python
+@pytest.mark.integration
+async def test_processor_with_real_dependencies(test_db, redis_client):
+    # Setup
+    repo = JobRepository(test_db)
+    job_manager = JobManager(repo, redis_client)
+    
+    # Create job
+    job = job_manager.create_new_job(
+        job_type=JobType.EMAIL_NOTIFICATION,
+        status=JobStatus.PENDING,
+    )
+    
+    # Create processor
+    processor = EmailNotificationProcessor(
+        redis_client=redis_client,
+        job_manager=job_manager,
+        smtp_host="localhost",
+        smtp_port=1025,
+    )
+    
+    # Process message
+    message = {
+        "MessageId": f"msg-{uuid4()}",
+        "Body": json.dumps({
+            "kind": "email_notification",
+            "job_id": str(job.id),
+            "email": "test@example.com",
+            "subject": "Test",
+            "body": "Body",
+        })
+    }
+    
+    result = await processor.process_message(message)
+    
+    # Verify
+    assert result == True
+    updated_job = job_manager.by_id(job.id)
+    assert updated_job.status == JobStatus.SUCCESS
+```
+
+## Monitoring
+
+```python
+from prometheus_client import Counter, Histogram
+import time
+
+# Metrics
+jobs_processed = Counter(
+    "jobs_processed_total",
+    "Total jobs processed",
+    ["job_type", "status"]
+)
+
+job_duration = Histogram(
+    "job_processing_duration_seconds",
+    "Job processing duration",
+    ["job_type"]
+)
+
+class MonitoredProcessor(BaseJobProcessor):
+    async def process_payload(self, payload: dict) -> bool:
+        job_id = UUID(payload["job_id"])
+        start_time = time.time()
+        
+        try:
+            # Process job
+            result = await self._do_work(payload)
+            
+            # Record success
+            jobs_processed.labels(
+                job_type=self.kind,
+                status="success"
+            ).inc()
+            
+            return result
+            
+        except Exception as e:
+            # Record failure
+            jobs_processed.labels(
+                job_type=self.kind,
+                status="failed"
+            ).inc()
+            raise
+            
+        finally:
+            # Record duration
+            duration = time.time() - start_time
+            job_duration.labels(job_type=self.kind).observe(duration)
+```
+
+## Best Practices
+
+### ✅ DO
+
+- Check `can_run()` before processing
+- Check `is_cancelled()` periodically in long jobs
+- Update status at start (RUNNING) and end (SUCCESS/FAILED)
+- Handle exceptions and update to FAILED
+- Use Redis deduplication lock
+- Log with job_id for traceability
+- Make operations idempotent when possible
+
+### ❌ DON'T
+
+- Skip status updates
+- Update database directly (use JobManager)
+- Ignore cancellation checks
+- Process without deduplication lock
+- Leave jobs stuck in RUNNING on error
+- Block indefinitely without timeout
+
+## Next Steps
+
+- **Build API**: [API Controller](06-api-controller.mdc)
+- **Understand locking**: [Redis Locking](07-redis-locking.mdc)
+- **Write tests**: [Testing Guide](08-testing.mdc)
+

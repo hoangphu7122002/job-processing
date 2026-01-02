@@ -1,0 +1,608 @@
+---
+description: Business logic, job lifecycle management, and coordination patterns with distributed locking
+globs: ["**/managers/**", "**/*manager*.py"]
+---
+
+# Job Manager - Business Logic & Coordination
+
+> **Related Files:**
+> - ⬆️ Previous: [Repository Layer](02-repository-layer.mdc)
+> - ➡️ Next: [Message Queue](04-message-queue.mdc)
+> - 🔧 Dependencies: [Redis Locking](07-redis-locking.mdc)
+> - 📘 Reference: [Kotlin Implementation](../../app/module-job/src/main/kotlin/c0x12c/job/JobManager.kt)
+
+## Purpose
+
+Job Manager orchestrates job lifecycle with thread-safe operations:
+- Creates and tracks jobs
+- Coordinates status updates with distributed locking
+- Manages job hierarchies (parent-child relationships)
+- Handles cancellation cascades
+
+**Key Principle**: All job operations MUST go through JobManager (never direct DB access)
+
+## Interface
+
+```python
+# managers/job_manager.py
+from typing import Optional
+from uuid import UUID
+
+class JobManager:
+    """Orchestrates job lifecycle with distributed locking"""
+    
+    def create_new_job(
+        self,
+        job_type: JobType,
+        status: JobStatus,
+        input_data: Optional[str] = None,
+        parent_id: Optional[UUID] = None,
+    ) -> Optional[JobEntity]:
+        """Create new job in database"""
+    
+    def update_job_status(self, job_id: UUID, status: JobStatus) -> None:
+        """Thread-safe status update with locking"""
+    
+    def cancel_job(self, job_id: UUID) -> bool:
+        """Recursively cancel job and all children"""
+    
+    def can_run(self, job_id: UUID) -> bool:
+        """Check if job is eligible for execution"""
+    
+    def is_cancelled(self, job_id: UUID) -> bool:
+        """Check if job was cancelled"""
+    
+    def by_id(self, job_id: UUID) -> Optional[JobEntity]:
+        """Get job by ID"""
+    
+    def by_ids(self, job_ids: List[UUID]) -> List[JobEntity]:
+        """Batch get jobs"""
+```
+
+## Implementation
+
+### Core Setup
+
+```python
+import redis
+from redis.lock import Lock
+from typing import Optional, List
+from uuid import UUID
+
+class JobManager:
+    LOCK_TTL = 3600  # 1 hour in seconds
+    PAGINATION_LIMIT = 100
+    
+    def __init__(self, repository: JobRepository, redis_client: redis.Redis):
+        self.repo = repository
+        self.redis = redis_client
+```
+
+### Creating Jobs
+
+```python
+def create_new_job(
+    self,
+    job_type: JobType,
+    status: JobStatus,
+    input_data: Optional[str] = None,
+    parent_id: Optional[UUID] = None,
+) -> Optional[JobEntity]:
+    """
+    Create new job and persist to database
+    
+    Returns:
+        JobEntity with generated ID, or None if insert fails
+    """
+    from uuid import uuid4
+    from datetime import datetime
+    
+    entity = JobEntity(
+        id=uuid4(),
+        type=job_type,
+        status=status,
+        input=input_data,
+        parent_id=parent_id,
+        created_at=datetime.utcnow(),
+    )
+    
+    saved_entity = self.repo.insert(entity)
+    return saved_entity
+```
+
+**Usage Example**:
+```python
+job = job_manager.create_new_job(
+    job_type=JobType.EMAIL_NOTIFICATION,
+    status=JobStatus.PENDING,
+    input_data=json.dumps({"email": "user@example.com", "subject": "Hello"}),
+)
+print(f"Created job {job.id}")
+```
+
+### Status Updates with Locking
+
+```python
+def update_job_status(self, job_id: UUID, status: JobStatus) -> None:
+    """
+    Thread-safe job status update with distributed locking
+    
+    Algorithm:
+    1. Check update counter to prevent excessive updates
+    2. Acquire distributed lock
+    3. Update job status (or aggregate from children)
+    4. Propagate to parent if exists
+    5. Decrement counter
+    
+    🔗 See: Redis Locking Guide for lock patterns
+    """
+    job = self.repo.find_by_id(job_id)
+    if not job:
+        return
+    
+    # Step 1: Check if we should continue with this update
+    count_lock_key = self._job_status_update_count_lock_key(job.id)
+    
+    with Lock(self.redis, count_lock_key, timeout=10):
+        count_key = self._job_status_update_count_key(job.id)
+        current_count = int(self.redis.get(count_key) or 0)
+        
+        # Skip if too many pending updates (prevents thundering herd)
+        if current_count > 1:
+            return
+        
+        # Increment counter
+        self.redis.setex(count_key, self.LOCK_TTL, current_count + 1)
+    
+    # Step 2: Perform the actual update
+    update_lock_key = self._job_status_update_lock_key(job.id)
+    
+    try:
+        with Lock(self.redis, update_lock_key, timeout=30):
+            child_count = self.repo.count_by_parent_id(job.id)
+            
+            if child_count == 0:
+                # No children - update directly
+                self.repo.update(job_id, status=status)
+            else:
+                # Has children - aggregate their status
+                self._update_parent_job_status(job_id, status)
+    finally:
+        # Step 3: Decrement counter
+        with Lock(self.redis, count_lock_key, timeout=10):
+            current_count = int(self.redis.get(count_key) or 0)
+            if current_count > 0:
+                self.redis.setex(count_key, self.LOCK_TTL, current_count - 1)
+    
+    # Step 4: Propagate to parent
+    if job.parent_id:
+        self.update_job_status(job.parent_id, status)
+```
+
+**Update Counter Pattern Explained**:
+```
+Request Timeline:
+|1 --------- |2 --------- |3 --------- |4(last)
+|run ------- |wait ------ |ignore ---- |ignore
+|count 0 --- |count 1 --- |count 2 --- |count 2
+
+Process 1: <----------------------------------------->
+Process 2:                                           <-------------------------->
+
+Result: Only 2 updates execute (1 and the final consolidated)
+```
+
+### Hierarchical Jobs
+
+```python
+def _update_parent_job_status(self, job_id: UUID, requested_status: JobStatus):
+    """
+    Update parent job based on children status aggregation
+    
+    Status Rules:
+    - CANCELLED if explicitly requested
+    - RUNNING if any child is running
+    - FAILED if any child failed
+    - PENDING if any child is pending
+    - SUCCESS if all children are success/cancelled
+    """
+    # Handle explicit cancellation
+    if requested_status == JobStatus.CANCELLED:
+        self.repo.update(job_id, status=JobStatus.CANCELLED)
+        return
+    
+    # Count children by status
+    pending = self.repo.count_by_parent_and_status(job_id, JobStatus.PENDING)
+    running = self.repo.count_by_parent_and_status(job_id, JobStatus.RUNNING)
+    success = self.repo.count_by_parent_and_status(job_id, JobStatus.SUCCESS)
+    failed = self.repo.count_by_parent_and_status(job_id, JobStatus.FAILED)
+    cancelled = self.repo.count_by_parent_and_status(job_id, JobStatus.CANCELLED)
+    
+    # Determine parent status
+    if running > 0:
+        new_status = JobStatus.RUNNING
+    elif failed > 0:
+        new_status = JobStatus.FAILED
+    elif pending > 0:
+        new_status = JobStatus.PENDING
+    else:
+        # All children are SUCCESS or CANCELLED
+        new_status = JobStatus.SUCCESS
+    
+    self.repo.update(job_id, status=new_status)
+```
+
+**Example Hierarchy**:
+```
+Parent Job (status: RUNNING)
+├── Child 1 (status: SUCCESS)   ─┐
+├── Child 2 (status: RUNNING)   ─┼─> Parent remains RUNNING
+└── Child 3 (status: PENDING)   ─┘
+
+When Child 2 finishes:
+Parent Job (status: RUNNING)
+├── Child 1 (status: SUCCESS)   ─┐
+├── Child 2 (status: SUCCESS)   ─┼─> Parent still has PENDING
+└── Child 3 (status: PENDING)   ─┘
+
+When Child 3 finishes:
+Parent Job (status: SUCCESS)
+├── Child 1 (status: SUCCESS)   ─┐
+├── Child 2 (status: SUCCESS)   ─┼─> Parent becomes SUCCESS
+└── Child 3 (status: SUCCESS)   ─┘
+```
+
+### Job Cancellation
+
+```python
+def cancel_job(self, job_id: UUID) -> bool:
+    """
+    Recursively cancel job and all children
+    
+    Process:
+    1. Acquire cancellation lock (prevent duplicates)
+    2. Cancel all child jobs recursively
+    3. Update current job to CANCELLED if running
+    4. Release lock
+    
+    Returns:
+        True if cancelled, False if already cancelling
+    """
+    cancel_lock_key = self._cancel_job_lock_key(job_id)
+    cancel_status_key = self._cancel_job_status_key(job_id)
+    
+    # Check if already cancelling
+    with Lock(self.redis, cancel_lock_key, timeout=10):
+        is_cancelling = self.redis.get(cancel_status_key)
+        if is_cancelling:
+            return False  # Already being cancelled
+        
+        # Mark as cancelling
+        self.redis.setex(cancel_status_key, self.LOCK_TTL, "true")
+    
+    try:
+        # Cancel all children recursively (paginated)
+        offset = 0
+        while True:
+            children = self.repo.find_by_parent_id(
+                job_id,
+                limit=self.PAGINATION_LIMIT,
+                offset=offset
+            )
+            
+            if not children:
+                break
+            
+            for child in children:
+                try:
+                    self.cancel_job(child.id)
+                except Exception as e:
+                    logger.error(f"Failed to cancel child job {child.id}: {e}")
+            
+            offset += self.PAGINATION_LIMIT
+        
+        # Cancel current job if still running
+        job = self.repo.find_by_id(job_id)
+        if job and job.status in (JobStatus.PENDING, JobStatus.RUNNING):
+            self.update_job_status(job_id, JobStatus.CANCELLED)
+        
+        return True
+        
+    finally:
+        # Clean up cancellation lock
+        with Lock(self.redis, cancel_lock_key, timeout=10):
+            self.redis.delete(cancel_status_key)
+```
+
+**Cancellation Flow**:
+```mermaid
+graph TD
+    A[User Cancels Parent] --> B{Check Lock}
+    B -->|Locked| C[Return False]
+    B -->|Not Locked| D[Set Lock]
+    D --> E[Get Children Page 1]
+    E --> F[Cancel Each Child]
+    F --> G{More Children?}
+    G -->|Yes| H[Get Next Page]
+    H --> F
+    G -->|No| I[Update Parent Status]
+    I --> J[Release Lock]
+    J --> K[Return True]
+```
+
+### Job Eligibility Checks
+
+```python
+def can_run(self, job_id: UUID) -> bool:
+    """
+    Check if job can be executed
+    
+    A job can run if:
+    - It exists in database
+    - Status is PENDING
+    
+    Uses lock to ensure consistent read
+    """
+    lock_key = self._job_status_update_lock_key(job_id)
+    
+    with Lock(self.redis, lock_key, timeout=10):
+        job = self.repo.find_by_id(job_id)
+        if not job:
+            return False
+        return job.status == JobStatus.PENDING
+
+
+def is_cancelled(self, job_id: UUID) -> bool:
+    """Check if job was cancelled"""
+    lock_key = self._job_status_update_lock_key(job_id)
+    
+    with Lock(self.redis, lock_key, timeout=10):
+        job = self.repo.find_by_id(job_id)
+        if not job:
+            return False
+        return job.status == JobStatus.CANCELLED
+```
+
+### Query Operations
+
+```python
+def by_id(self, job_id: UUID) -> Optional[JobEntity]:
+    """Get job by ID (no locking needed for reads)"""
+    return self.repo.find_by_id(job_id)
+
+
+def by_ids(self, job_ids: List[UUID]) -> List[JobEntity]:
+    """Batch get jobs by IDs"""
+    return self.repo.find_by_ids(job_ids)
+
+
+def last_by_type_and_not_status(
+    self,
+    job_type: JobType,
+    excluded_status: JobStatus
+) -> Optional[JobEntity]:
+    """Get most recent job of type, excluding a status"""
+    # Note: Implement in repository if needed frequently
+    pass
+```
+
+### Redis Key Helpers
+
+```python
+def _job_status_update_lock_key(self, job_id: UUID) -> str:
+    """Lock key for status updates"""
+    return f"job-update-status-lock-{job_id}"
+
+
+def _job_status_update_count_key(self, job_id: UUID) -> str:
+    """Counter key for update throttling"""
+    return f"job-update-status-count-{job_id}"
+
+
+def _job_status_update_count_lock_key(self, job_id: UUID) -> str:
+    """Lock key for counter access"""
+    return f"job-update-status-count-lock-{job_id}"
+
+
+def _cancel_job_lock_key(self, job_id: UUID) -> str:
+    """Lock key for cancellation"""
+    return f"job-cancel-lock-{job_id}"
+
+
+def _cancel_job_status_key(self, job_id: UUID) -> str:
+    """Status key for cancellation flag"""
+    return f"job-cancel-status-{job_id}"
+```
+
+## Usage Patterns
+
+### Creating Simple Job
+
+```python
+# In API controller
+job = job_manager.create_new_job(
+    job_type=JobType.EMAIL_NOTIFICATION,
+    status=JobStatus.PENDING,
+    input_data=json.dumps({"email": "user@example.com"}),
+)
+
+# Send to queue
+await job_producer.send(EmailPayload(job_id=job.id, ...))
+```
+
+### Creating Hierarchical Jobs
+
+```python
+# Create parent
+parent_job = job_manager.create_new_job(
+    job_type=JobType.REPORT_GENERATION,
+    status=JobStatus.PENDING,
+)
+
+# Create children
+for data_source in sources:
+    child_job = job_manager.create_new_job(
+        job_type=JobType.DATA_PROCESSING,
+        status=JobStatus.PENDING,
+        parent_id=parent_job.id,
+        input_data=json.dumps({"source": data_source}),
+    )
+    await job_producer.send(DataPayload(job_id=child_job.id, ...))
+```
+
+### Processor Status Updates
+
+```python
+# In job processor
+async def process_payload(self, payload: dict):
+    job_id = UUID(payload["job_id"])
+    
+    # Check if can run
+    if not self.job_manager.can_run(job_id):
+        logger.warning(f"Job {job_id} cannot run")
+        return True  # Already handled
+    
+    try:
+        # Start processing
+        self.job_manager.update_job_status(job_id, JobStatus.RUNNING)
+        
+        # Execute business logic
+        result = await self.do_work(payload)
+        
+        # Mark success
+        self.job_manager.update_job_status(job_id, JobStatus.SUCCESS)
+        return True
+        
+    except Exception as e:
+        logger.error(f"Job {job_id} failed: {e}")
+        self.job_manager.update_job_status(job_id, JobStatus.FAILED)
+        return False
+```
+
+## Common Patterns
+
+### Stuck Job Detection
+
+```python
+def find_and_fix_stuck_jobs(job_manager: JobManager, repo: JobRepository):
+    """Find jobs stuck in RUNNING and mark as FAILED"""
+    from datetime import datetime, timedelta
+    
+    threshold = datetime.utcnow() - timedelta(minutes=10)
+    stuck_jobs = repo.find_stuck_jobs(minutes=10)
+    
+    for job in stuck_jobs:
+        logger.warning(f"Marking stuck job {job.id} as FAILED")
+        job_manager.update_job_status(job.id, JobStatus.FAILED)
+```
+
+### Job Progress Tracking
+
+```python
+def get_job_progress(job_manager: JobManager, repo: JobRepository, job_id: UUID) -> dict:
+    """Get job progress with child statistics"""
+    job = job_manager.by_id(job_id)
+    if not job:
+        return None
+    
+    total_children = repo.count_by_parent_id(job.id)
+    
+    if total_children == 0:
+        return {
+            "job_id": job.id,
+            "status": job.status,
+            "progress": 100 if job.status == JobStatus.SUCCESS else 0,
+        }
+    
+    completed = repo.count_by_parent_and_status(job.id, JobStatus.SUCCESS)
+    failed = repo.count_by_parent_and_status(job.id, JobStatus.FAILED)
+    
+    progress = ((completed + failed) / total_children) * 100
+    
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "total_children": total_children,
+        "completed": completed,
+        "failed": failed,
+        "progress": progress,
+    }
+```
+
+## Testing
+
+### Unit Test with Mocks
+
+```python
+from unittest.mock import Mock
+import pytest
+
+def test_create_job():
+    # Arrange
+    mock_repo = Mock(spec=JobRepository)
+    mock_redis = Mock(spec=redis.Redis)
+    manager = JobManager(mock_repo, mock_redis)
+    
+    mock_repo.insert.return_value = JobEntity(
+        id=uuid4(),
+        type=JobType.EMAIL_NOTIFICATION,
+        status=JobStatus.PENDING,
+    )
+    
+    # Act
+    job = manager.create_new_job(
+        job_type=JobType.EMAIL_NOTIFICATION,
+        status=JobStatus.PENDING,
+    )
+    
+    # Assert
+    assert job is not None
+    assert job.type == JobType.EMAIL_NOTIFICATION
+    assert job.status == JobStatus.PENDING
+    assert mock_repo.insert.called
+```
+
+### Integration Test
+
+```python
+@pytest.mark.integration
+def test_status_update_with_locking(test_db, redis_client):
+    repo = JobRepository(test_db)
+    manager = JobManager(repo, redis_client)
+    
+    # Create job
+    job = manager.create_new_job(JobType.EMAIL_NOTIFICATION, JobStatus.PENDING)
+    
+    # Update status
+    manager.update_job_status(job.id, JobStatus.RUNNING)
+    
+    # Verify
+    updated_job = manager.by_id(job.id)
+    assert updated_job.status == JobStatus.RUNNING
+```
+
+🔗 **See also**: [Testing Guide - Manager Tests](08-testing.mdc#manager-tests)
+
+## Troubleshooting
+
+### Issue: Jobs Stuck in RUNNING
+**Symptoms**: Jobs never complete  
+**Causes**: Worker crashed, exception not caught  
+**Solution**: Implement stuck job detection (see pattern above)
+
+### Issue: Status Updates Not Persisting
+**Symptoms**: Status reverts to old value  
+**Causes**: Race condition, lock timeout  
+**Solution**: Increase lock timeout, check Redis connectivity
+
+### Issue: Cancellation Doesn't Propagate
+**Symptoms**: Child jobs continue running  
+**Causes**: Parent-child relationship not set  
+**Solution**: Verify parent_id is set on child creation
+
+## Next Steps
+
+- **Set up messaging**: [Message Queue](04-message-queue.mdc)
+- **Create processors**: [Job Processor](05-job-processor.mdc)
+- **Understand locking**: [Redis Locking](07-redis-locking.mdc)
+

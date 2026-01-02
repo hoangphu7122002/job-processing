@@ -1,0 +1,978 @@
+---
+description: Complete Python implementation guide with code examples and integration patterns
+globs: ["**/*.py"]
+---
+
+# Job Processing Architecture - Python Implementation Guide
+
+## Table of Contents
+1. [Architecture Overview](#architecture-overview)
+2. [Component Details](#component-details)
+3. [Python Implementation](#python-implementation)
+4. [Integration Examples](#integration-examples)
+5. [Testing Strategy](#testing-strategy)
+
+---
+
+## Architecture Overview
+
+This architecture implements a distributed, scalable job processing system inspired by the Kotlin implementation in this codebase. It decouples job creation from execution using message queues and ensures data consistency with distributed locking.
+
+### System Flow Diagram
+
+```mermaid
+graph TB
+    Client[Client/API] -->|1. Create Job| API[REST Controller]
+    API -->|2. Save Job| Manager[Job Manager]
+    Manager -->|3. Insert| Repo[Job Repository]
+    Manager -->|4. Lock Check| Redis[Redis Cache]
+    API -->|5. Send Payload| Producer[Job Producer]
+    Producer -->|6. Publish| Queue[SQS/RabbitMQ]
+    
+    Worker[Worker Process] -->|7. Poll| Queue
+    Worker -->|8. Dispatch| Consumer[Job Consumer]
+    Consumer -->|9. Route by kind| Processor[Job Processor]
+    Processor -->|10. Check Lock| Redis
+    Processor -->|11. Update Status| Manager
+    Manager -->|12. Persist| Repo
+```
+
+### Key Design Principles
+
+1. **Separation of Concerns**: Repository (data), Manager (logic), Processor (execution)
+2. **Exactly-Once Processing**: Redis-based deduplication prevents duplicate execution
+3. **Distributed Locking**: Thread-safe operations across multiple workers
+4. **Job Hierarchy**: Parent-child relationships for complex workflows
+5. **Async Communication**: Non-blocking job submission via message queue
+
+---
+
+## Component Details
+
+### 1. Job Status State Machine
+
+```
+PENDING ──────┐
+              ↓
+           RUNNING ──→ SUCCESS
+              ↓
+              └──────→ FAILED
+              ↓
+           CANCELLED
+```
+
+**Status Transitions**:
+- `PENDING`: Job created, waiting for worker
+- `RUNNING`: Worker processing job
+- `SUCCESS`: Job completed successfully
+- `FAILED`: Job failed with error
+- `CANCELLED`: Job cancelled by user (can happen from PENDING or RUNNING)
+
+### 2. Redis Locking Strategy
+
+**Problem**: Multiple workers might process the same message (at-least-once delivery)
+
+**Solution**: Use Redis as distributed lock with message ID as key
+
+```python
+# Pseudo-code for exactly-once processing
+def process_message(message):
+    lock_key = f"{namespace}:message:{message.id}"
+    if redis.set_if_not_exists(lock_key, "locked", ttl=60):
+        # First time seeing this message
+        execute_job(message.payload)
+    else:
+        # Already processed or processing
+        skip_message()
+```
+
+**Problem**: Concurrent status updates for same job
+
+**Solution**: Use distributed lock + update counter
+
+```python
+def update_job_status(job_id, new_status):
+    with redis.lock(f"job-update-status-lock-{job_id}"):
+        # Check update counter to prevent excessive updates
+        count = redis.get(f"job-update-status-count-{job_id}") or 0
+        if count > 1:
+            return  # Skip this update
+        
+        redis.incr(f"job-update-status-count-{job_id}")
+        
+        try:
+            # Perform actual update
+            repo.update(job_id, status=new_status)
+        finally:
+            redis.decr(f"job-update-status-count-{job_id}")
+```
+
+---
+
+## Python Implementation
+
+### Core Models
+
+```python
+# models/job_status.py
+from enum import Enum
+
+class JobStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCESS = "success"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+# models/job_type.py
+class JobType(str, Enum):
+    EMAIL_NOTIFICATION = "email_notification"
+    DATA_PROCESSING = "data_processing"
+    REPORT_GENERATION = "report_generation"
+
+
+# models/job_entity.py
+from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID, uuid4
+from typing import Optional
+
+@dataclass
+class JobEntity:
+    id: UUID
+    type: JobType
+    status: JobStatus
+    parent_id: Optional[UUID] = None
+    input: Optional[str] = None
+    output: Optional[str] = None
+    error: Optional[str] = None
+    sqs_message_id: Optional[str] = None
+    created_at: datetime = None
+    updated_at: Optional[datetime] = None
+    
+    def __post_init__(self):
+        if not self.id:
+            self.id = uuid4()
+        if not self.created_at:
+            self.created_at = datetime.utcnow()
+```
+
+### Repository Layer (SQLAlchemy)
+
+```python
+# repository/job_repository.py
+from sqlalchemy import Column, String, Text, DateTime, ForeignKey
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import Session
+from typing import Optional, List
+from uuid import UUID
+import uuid
+
+class JobTable(Base):
+    __tablename__ = "jobs"
+    
+    id = Column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    parent_id = Column(PG_UUID(as_uuid=True), nullable=True)
+    status = Column(String(255), nullable=False)
+    type = Column(String(255), nullable=False)
+    sqs_message_id = Column(String(255), nullable=True)
+    error = Column(Text, nullable=True)
+    input = Column(Text, nullable=True)
+    output = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=True)
+    deleted_at = Column(DateTime, nullable=True)
+
+
+class JobRepository:
+    def __init__(self, session: Session):
+        self.session = session
+    
+    def insert(self, entity: JobEntity) -> Optional[JobEntity]:
+        job = JobTable(
+            id=entity.id,
+            parent_id=entity.parent_id,
+            status=entity.status.value,
+            type=entity.type.value,
+            input=entity.input,
+            created_at=entity.created_at,
+        )
+        self.session.add(job)
+        self.session.commit()
+        return self._to_entity(job)
+    
+    def update(
+        self,
+        job_id: UUID,
+        status: Optional[JobStatus] = None,
+        error: Optional[str] = None,
+        output: Optional[str] = None,
+    ):
+        job = self.session.query(JobTable).filter(JobTable.id == job_id).first()
+        if not job:
+            return
+        
+        if status:
+            job.status = status.value
+        if error is not None:
+            job.error = error
+        if output is not None:
+            job.output = output
+        
+        job.updated_at = datetime.utcnow()
+        self.session.commit()
+    
+    def find_by_id(self, job_id: UUID) -> Optional[JobEntity]:
+        job = self.session.query(JobTable).filter(
+            JobTable.id == job_id,
+            JobTable.deleted_at.is_(None)
+        ).first()
+        return self._to_entity(job) if job else None
+    
+    def count_by_parent_id(self, parent_id: UUID) -> int:
+        return self.session.query(JobTable).filter(
+            JobTable.parent_id == parent_id,
+            JobTable.deleted_at.is_(None)
+        ).count()
+    
+    def count_by_parent_and_status(self, parent_id: UUID, status: JobStatus) -> int:
+        return self.session.query(JobTable).filter(
+            JobTable.parent_id == parent_id,
+            JobTable.status == status.value,
+            JobTable.deleted_at.is_(None)
+        ).count()
+    
+    def find_by_parent_id(self, parent_id: UUID, limit: int, offset: int) -> List[JobEntity]:
+        jobs = self.session.query(JobTable).filter(
+            JobTable.parent_id == parent_id,
+            JobTable.deleted_at.is_(None)
+        ).limit(limit).offset(offset).all()
+        return [self._to_entity(job) for job in jobs]
+    
+    def _to_entity(self, job: JobTable) -> JobEntity:
+        return JobEntity(
+            id=job.id,
+            type=JobType(job.type),
+            status=JobStatus(job.status),
+            parent_id=job.parent_id,
+            input=job.input,
+            output=job.output,
+            error=job.error,
+            sqs_message_id=job.sqs_message_id,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+        )
+```
+
+### Job Manager with Distributed Locking
+
+```python
+# managers/job_manager.py
+import redis
+from redis.lock import Lock
+from typing import Optional
+from uuid import UUID
+
+class JobManager:
+    LOCK_TTL = 3600  # 1 hour
+    
+    def __init__(self, repository: JobRepository, redis_client: redis.Redis):
+        self.repo = repository
+        self.redis = redis_client
+    
+    def create_new_job(
+        self,
+        job_type: JobType,
+        status: JobStatus,
+        input_data: Optional[str] = None,
+        parent_id: Optional[UUID] = None,
+    ) -> Optional[JobEntity]:
+        """Create new job and persist to database"""
+        entity = JobEntity(
+            id=uuid4(),
+            type=job_type,
+            status=status,
+            input=input_data,
+            parent_id=parent_id,
+        )
+        return self.repo.insert(entity)
+    
+    def update_job_status(self, job_id: UUID, status: JobStatus):
+        """Thread-safe job status update with distributed locking"""
+        job = self.repo.find_by_id(job_id)
+        if not job:
+            return
+        
+        # Check if we should continue with this update
+        count_lock_key = f"job-update-status-count-lock-{job_id}"
+        with Lock(self.redis, count_lock_key, timeout=10):
+            count_key = f"job-update-status-count-{job_id}"
+            current_count = int(self.redis.get(count_key) or 0)
+            
+            if current_count > 1:
+                return  # Skip excessive updates
+            
+            self.redis.setex(count_key, self.LOCK_TTL, current_count + 1)
+        
+        # Perform the actual update
+        update_lock_key = f"job-update-status-lock-{job_id}"
+        try:
+            with Lock(self.redis, update_lock_key, timeout=30):
+                child_count = self.repo.count_by_parent_id(job.id)
+                
+                if child_count == 0:
+                    # No children, update directly
+                    self.repo.update(job_id, status=status)
+                else:
+                    # Has children, aggregate their status
+                    self._update_parent_job_status(job_id, status)
+        finally:
+            # Decrement counter
+            with Lock(self.redis, count_lock_key, timeout=10):
+                current_count = int(self.redis.get(count_key) or 0)
+                if current_count > 0:
+                    self.redis.setex(count_key, self.LOCK_TTL, current_count - 1)
+        
+        # Propagate to parent if exists
+        if job.parent_id:
+            self.update_job_status(job.parent_id, status)
+    
+    def _update_parent_job_status(self, job_id: UUID, requested_status: JobStatus):
+        """Update parent job based on children status"""
+        pending = self.repo.count_by_parent_and_status(job_id, JobStatus.PENDING)
+        running = self.repo.count_by_parent_and_status(job_id, JobStatus.RUNNING)
+        success = self.repo.count_by_parent_and_status(job_id, JobStatus.SUCCESS)
+        failed = self.repo.count_by_parent_and_status(job_id, JobStatus.FAILED)
+        cancelled = self.repo.count_by_parent_and_status(job_id, JobStatus.CANCELLED)
+        
+        # Determine parent status based on children
+        if requested_status == JobStatus.CANCELLED:
+            new_status = JobStatus.CANCELLED
+        elif running > 0:
+            new_status = JobStatus.RUNNING
+        elif failed > 0:
+            new_status = JobStatus.FAILED
+        elif pending > 0:
+            new_status = JobStatus.PENDING
+        else:
+            new_status = JobStatus.SUCCESS
+        
+        self.repo.update(job_id, status=new_status)
+    
+    def cancel_job(self, job_id: UUID) -> bool:
+        """Recursively cancel job and all children"""
+        cancel_lock_key = f"job-cancel-lock-{job_id}"
+        cancel_status_key = f"job-cancel-status-{job_id}"
+        
+        # Check if already cancelling
+        with Lock(self.redis, cancel_lock_key, timeout=10):
+            is_cancelling = self.redis.get(cancel_status_key)
+            if is_cancelling:
+                return False
+            self.redis.setex(cancel_status_key, self.LOCK_TTL, "true")
+        
+        try:
+            # Cancel all children recursively
+            offset = 0
+            limit = 100
+            while True:
+                children = self.repo.find_by_parent_id(job_id, limit, offset)
+                if not children:
+                    break
+                
+                for child in children:
+                    try:
+                        self.cancel_job(child.id)
+                    except Exception as e:
+                        logger.error(f"Failed to cancel child job {child.id}: {e}")
+                
+                offset += limit
+            
+            # Cancel current job if still running
+            job = self.repo.find_by_id(job_id)
+            if job and job.status in (JobStatus.PENDING, JobStatus.RUNNING):
+                self.update_job_status(job_id, JobStatus.CANCELLED)
+            
+            return True
+        finally:
+            # Clean up cancellation lock
+            with Lock(self.redis, cancel_lock_key, timeout=10):
+                self.redis.delete(cancel_status_key)
+    
+    def can_run(self, job_id: UUID) -> bool:
+        """Check if job can be executed"""
+        lock_key = f"job-update-status-lock-{job_id}"
+        with Lock(self.redis, lock_key, timeout=10):
+            job = self.repo.find_by_id(job_id)
+            return job is not None and job.status == JobStatus.PENDING
+    
+    def by_id(self, job_id: UUID) -> Optional[JobEntity]:
+        """Get job by ID with child statistics"""
+        return self.repo.find_by_id(job_id)
+```
+
+### Message Queue Producer
+
+```python
+# queue/job_producer.py
+import boto3
+import json
+from dataclasses import asdict
+from typing import Optional
+
+class JobPayload:
+    """Base class for job payloads"""
+    def __init__(self, kind: str, queue_tag: str = "default"):
+        self.kind = kind
+        self.queue_tag = queue_tag
+    
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+class EmailNotificationPayload(JobPayload):
+    def __init__(self, job_id: UUID, email: str, subject: str, body: str):
+        super().__init__(kind="email_notification")
+        self.job_id = job_id
+        self.email = email
+        self.subject = subject
+        self.body = body
+
+
+class JobProducer:
+    def __init__(self, sqs_client, queue_urls: dict):
+        self.sqs = sqs_client
+        self.queue_urls = queue_urls
+    
+    async def send(self, payload: JobPayload, delay_seconds: Optional[int] = None) -> bool:
+        """Send job payload to SQS queue"""
+        queue_url = self.queue_urls.get(payload.queue_tag)
+        if not queue_url:
+            logger.warning(f"Queue URL not found for tag: {payload.queue_tag}")
+            return False
+        
+        try:
+            message_body = json.dumps(payload.to_dict())
+            kwargs = {
+                "QueueUrl": queue_url,
+                "MessageBody": message_body,
+            }
+            
+            if delay_seconds and 1 <= delay_seconds <= 899:
+                kwargs["DelaySeconds"] = delay_seconds
+            
+            self.sqs.send_message(**kwargs)
+            return True
+        except Exception as e:
+            logger.error(f"Failed to send message: {e}")
+            return False
+```
+
+### Message Queue Consumer & Processor
+
+```python
+# queue/base_processor.py
+from abc import ABC, abstractmethod
+from typing import Type
+import json
+
+class BaseJobProcessor(ABC):
+    def __init__(self, kind: str, redis_client: redis.Redis, namespace: str = "job"):
+        self.kind = kind
+        self.redis = redis_client
+        self.namespace = namespace
+        self.max_job_duration = 60  # seconds
+    
+    async def process_message(self, message: dict) -> bool:
+        """Process SQS message with exactly-once semantics"""
+        body = json.loads(message["Body"])
+        message_kind = body.get("kind")
+        
+        if message_kind != self.kind:
+            return False
+        
+        # Exactly-once check using Redis
+        message_id = message["MessageId"]
+        lock_key = f"{self.namespace}:message:{message_id}"
+        
+        # Try to acquire lock
+        if not self.redis.set(lock_key, "processing", nx=True, ex=self.max_job_duration):
+            # Already processed or processing
+            logger.info(f"Message {message_id} already processed, skipping")
+            return True
+        
+        # Process the payload
+        try:
+            return await self.process_payload(body)
+        except Exception as e:
+            logger.error(f"Error processing message: {e}")
+            return False
+    
+    @abstractmethod
+    async def process_payload(self, payload: dict) -> bool:
+        """Implement business logic here"""
+        pass
+
+
+# queue/email_processor.py
+class EmailNotificationProcessor(BaseJobProcessor):
+    def __init__(
+        self,
+        redis_client: redis.Redis,
+        job_manager: JobManager,
+        email_service,
+    ):
+        super().__init__(kind="email_notification", redis_client=redis_client)
+        self.job_manager = job_manager
+        self.email_service = email_service
+    
+    async def process_payload(self, payload: dict) -> bool:
+        job_id = UUID(payload["job_id"])
+        email = payload["email"]
+        subject = payload["subject"]
+        body = payload["body"]
+        
+        # Check if job can run
+        if not self.job_manager.can_run(job_id):
+            logger.warning(f"Job {job_id} is not in a state to run")
+            return True
+        
+        try:
+            # Update status to RUNNING
+            self.job_manager.update_job_status(job_id, JobStatus.RUNNING)
+            
+            # Execute business logic
+            result = await self.email_service.send_email(email, subject, body)
+            
+            # Update status to SUCCESS
+            self.job_manager.update_job_status(job_id, JobStatus.SUCCESS)
+            return True
+        except Exception as e:
+            logger.error(f"Failed to process email job {job_id}: {e}")
+            self.job_manager.update_job_status(job_id, JobStatus.FAILED)
+            return False
+
+
+# queue/job_consumer.py
+import asyncio
+
+class JobConsumer:
+    def __init__(
+        self,
+        sqs_client,
+        queue_urls: dict,
+        processors: list[BaseJobProcessor],
+        parallelism: int = 10,
+    ):
+        self.sqs = sqs_client
+        self.queue_urls = queue_urls
+        self.processors = processors
+        self.parallelism = parallelism
+        self.running = False
+    
+    async def start(self):
+        """Start consuming messages from all queues"""
+        self.running = True
+        tasks = []
+        
+        for queue_name, queue_url in self.queue_urls.items():
+            # Launch multiple worker coroutines per queue
+            for _ in range(self.parallelism):
+                task = asyncio.create_task(self._poll_queue(queue_url))
+                tasks.append(task)
+        
+        await asyncio.gather(*tasks)
+    
+    async def stop(self):
+        """Stop consuming messages"""
+        self.running = False
+    
+    async def _poll_queue(self, queue_url: str):
+        """Poll messages from SQS queue"""
+        while self.running:
+            try:
+                response = self.sqs.receive_message(
+                    QueueUrl=queue_url,
+                    MaxNumberOfMessages=10,
+                    WaitTimeSeconds=20,  # Long polling
+                )
+                
+                messages = response.get("Messages", [])
+                for message in messages:
+                    # Process message
+                    if await self._process_message(message):
+                        # Delete if successful
+                        self._delete_message(queue_url, message)
+            except Exception as e:
+                logger.error(f"Error polling queue: {e}")
+                await asyncio.sleep(1)
+    
+    async def _process_message(self, message: dict) -> bool:
+        """Route message to appropriate processor"""
+        for processor in self.processors:
+            if await processor.process_message(message):
+                return True
+        return False
+    
+    def _delete_message(self, queue_url: str, message: dict):
+        """Delete message from queue"""
+        try:
+            self.sqs.delete_message(
+                QueueUrl=queue_url,
+                ReceiptHandle=message["ReceiptHandle"],
+            )
+        except Exception as e:
+            logger.error(f"Failed to delete message: {e}")
+```
+
+### REST API Controller (FastAPI)
+
+```python
+# api/job_controller.py
+from fastapi import APIRouter, HTTPException, Depends
+from pydantic import BaseModel
+from uuid import UUID
+
+router = APIRouter(prefix="/api/jobs", tags=["jobs"])
+
+class CreateJobRequest(BaseModel):
+    type: JobType
+    input: Optional[str] = None
+
+class CreateJobResponse(BaseModel):
+    success: bool
+    job_id: Optional[UUID] = None
+
+class JobStatusResponse(BaseModel):
+    id: UUID
+    type: JobType
+    status: JobStatus
+    created_at: datetime
+    updated_at: Optional[datetime]
+
+@router.post("/", response_model=CreateJobResponse)
+async def create_job(
+    request: CreateJobRequest,
+    job_manager: JobManager = Depends(get_job_manager),
+    job_producer: JobProducer = Depends(get_job_producer),
+):
+    """Create a new job and queue it for processing"""
+    # Create job in database
+    job = job_manager.create_new_job(
+        job_type=request.type,
+        status=JobStatus.PENDING,
+        input_data=request.input,
+    )
+    
+    if not job:
+        raise HTTPException(status_code=500, detail="Failed to create job")
+    
+    # Send to queue based on job type
+    payload = _create_payload_for_job(job)
+    success = await job_producer.send(payload)
+    
+    if not success:
+        raise HTTPException(status_code=500, detail="Failed to queue job")
+    
+    return CreateJobResponse(success=True, job_id=job.id)
+
+@router.get("/{job_id}", response_model=JobStatusResponse)
+async def get_job_status(
+    job_id: UUID,
+    job_manager: JobManager = Depends(get_job_manager),
+):
+    """Get job status by ID"""
+    job = job_manager.by_id(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    
+    return JobStatusResponse(
+        id=job.id,
+        type=job.type,
+        status=job.status,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+    )
+
+@router.post("/{job_id}/cancel")
+async def cancel_job(
+    job_id: UUID,
+    job_manager: JobManager = Depends(get_job_manager),
+):
+    """Cancel job and all children"""
+    success = job_manager.cancel_job(job_id)
+    if not success:
+        raise HTTPException(status_code=400, detail="Job is already being cancelled")
+    
+    return {"success": True, "message": "Job cancelled successfully"}
+
+def _create_payload_for_job(job: JobEntity) -> JobPayload:
+    """Factory to create appropriate payload based on job type"""
+    if job.type == JobType.EMAIL_NOTIFICATION:
+        data = json.loads(job.input)
+        return EmailNotificationPayload(
+            job_id=job.id,
+            email=data["email"],
+            subject=data["subject"],
+            body=data["body"],
+        )
+    # Add more job types here
+    raise ValueError(f"Unknown job type: {job.type}")
+```
+
+---
+
+## Integration Examples
+
+### Complete Flow Example
+
+```python
+# 1. Setup dependencies
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+import redis
+import boto3
+
+# Database
+engine = create_engine("postgresql://user:pass@localhost/db")
+Session = sessionmaker(bind=engine)
+session = Session()
+
+# Redis
+redis_client = redis.Redis(host="localhost", port=6379, decode_responses=True)
+
+# SQS
+sqs_client = boto3.client("sqs", region_name="us-east-1")
+
+# Initialize components
+job_repository = JobRepository(session)
+job_manager = JobManager(job_repository, redis_client)
+job_producer = JobProducer(
+    sqs_client,
+    queue_urls={"default": "https://sqs..."}
+)
+
+# 2. API: Create job and send to queue
+@router.post("/send-email")
+async def send_email_endpoint(email: str, subject: str, body: str):
+    # Create job
+    job = job_manager.create_new_job(
+        job_type=JobType.EMAIL_NOTIFICATION,
+        status=JobStatus.PENDING,
+        input_data=json.dumps({"email": email, "subject": subject, "body": body}),
+    )
+    
+    # Queue for processing
+    payload = EmailNotificationPayload(job.id, email, subject, body)
+    await job_producer.send(payload)
+    
+    return {"job_id": job.id}
+
+# 3. Worker: Process messages
+email_processor = EmailNotificationProcessor(
+    redis_client=redis_client,
+    job_manager=job_manager,
+    email_service=email_service,
+)
+
+consumer = JobConsumer(
+    sqs_client=sqs_client,
+    queue_urls={"default": "https://sqs..."},
+    processors=[email_processor],
+    parallelism=10,
+)
+
+# Start worker
+await consumer.start()
+
+# 4. Client: Check job status
+async def check_job():
+    job_id = "..."
+    job = job_manager.by_id(job_id)
+    print(f"Job {job_id} status: {job.status}")
+```
+
+---
+
+## Testing Strategy
+
+### Unit Tests
+
+```python
+# tests/test_job_manager.py
+import pytest
+from unittest.mock import Mock
+
+def test_create_job():
+    # Arrange
+    mock_repo = Mock(spec=JobRepository)
+    mock_redis = Mock(spec=redis.Redis)
+    manager = JobManager(mock_repo, mock_redis)
+    
+    # Act
+    job = manager.create_new_job(JobType.EMAIL_NOTIFICATION, JobStatus.PENDING)
+    
+    # Assert
+    assert mock_repo.insert.called
+    assert job.type == JobType.EMAIL_NOTIFICATION
+    assert job.status == JobStatus.PENDING
+
+def test_update_status_with_locking():
+    # Test concurrent status updates
+    pass
+
+def test_cancel_job_recursively():
+    # Test cancellation of parent and children
+    pass
+```
+
+### Integration Tests
+
+```python
+# tests/integration/test_job_flow.py
+import pytest
+from testcontainers.postgres import PostgresContainer
+from testcontainers.redis import RedisContainer
+
+@pytest.fixture(scope="session")
+def postgres():
+    with PostgresContainer("postgres:14") as container:
+        yield container
+
+@pytest.fixture(scope="session")
+def redis_container():
+    with RedisContainer() as container:
+        yield container
+
+async def test_complete_job_flow(postgres, redis_container):
+    # Setup
+    # ... initialize all components
+    
+    # Create job via API
+    response = await client.post("/api/jobs", json={
+        "type": "email_notification",
+        "input": json.dumps({"email": "test@example.com"})
+    })
+    job_id = response.json()["job_id"]
+    
+    # Wait for processing
+    await asyncio.sleep(2)
+    
+    # Check status
+    response = await client.get(f"/api/jobs/{job_id}")
+    assert response.json()["status"] == "success"
+```
+
+---
+
+## Performance Optimization
+
+### Database Indexing
+
+```sql
+CREATE INDEX idx_jobs_status ON jobs(status);
+CREATE INDEX idx_jobs_type ON jobs(type);
+CREATE INDEX idx_jobs_parent_id ON jobs(parent_id);
+CREATE INDEX idx_jobs_created_at ON jobs(created_at DESC);
+```
+
+### Redis Connection Pooling
+
+```python
+from redis import ConnectionPool
+
+pool = ConnectionPool(host='localhost', port=6379, max_connections=50)
+redis_client = redis.Redis(connection_pool=pool)
+```
+
+### SQS Batch Operations
+
+```python
+# Batch send messages
+entries = [
+    {"Id": str(i), "MessageBody": json.dumps(payload)}
+    for i, payload in enumerate(payloads)
+]
+sqs.send_message_batch(QueueUrl=queue_url, Entries=entries)
+```
+
+---
+
+## Monitoring & Observability
+
+```python
+# Add metrics
+from prometheus_client import Counter, Histogram
+
+job_created_counter = Counter("jobs_created_total", "Total jobs created", ["type"])
+job_processed_histogram = Histogram("job_processing_duration_seconds", "Job processing duration")
+
+# Use in code
+job_created_counter.labels(type=job.type).inc()
+
+with job_processed_histogram.time():
+    await process_job(payload)
+```
+
+---
+
+## Deployment Considerations
+
+### Docker Compose Setup
+
+```yaml
+version: '3.8'
+services:
+  api:
+    build: ./api
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://user:pass@postgres/db
+      REDIS_URL: redis://redis:6379
+      AWS_REGION: us-east-1
+  
+  worker:
+    build: ./worker
+    environment:
+      DATABASE_URL: postgresql://user:pass@postgres/db
+      REDIS_URL: redis://redis:6379
+      AWS_REGION: us-east-1
+    deploy:
+      replicas: 3
+  
+  postgres:
+    image: postgres:14
+    environment:
+      POSTGRES_PASSWORD: pass
+  
+  redis:
+    image: redis:7
+  
+  localstack:
+    image: localstack/localstack
+    environment:
+      SERVICES: sqs
+```
+
+### Kubernetes Deployment
+
+- Use Horizontal Pod Autoscaler for workers
+- Configure liveness/readiness probes
+- Use persistent volumes for PostgreSQL
+- Deploy Redis in cluster mode for HA
+
+---
+
+## Conclusion
+
+This architecture provides a solid foundation for distributed job processing in Python. Key benefits:
+
+- **Scalability**: Add more workers horizontally
+- **Reliability**: Exactly-once processing with Redis
+- **Observability**: Comprehensive job status tracking
+- **Flexibility**: Easy to add new job types
+
+Adapt the implementation based on your specific requirements (queue provider, ORM, async framework, etc.).
+

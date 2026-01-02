@@ -1,0 +1,463 @@
+---
+description: Distributed locking strategies, concurrency control, and Redis-based coordination patterns
+globs: ["**/*.py"]
+---
+
+# Redis Locking - Distributed Concurrency Control
+
+> **Related Files:**
+> - Used by: [Job Manager](03-job-manager.mdc) | [Job Processor](05-job-processor.mdc)
+> - 📘 Reference: [Kotlin Implementation](../../core/module-redis/)
+
+## Purpose
+
+Redis provides distributed locking for:
+- **Message deduplication** (exactly-once processing)
+- **Status update coordination** (prevent race conditions)
+- **Cancellation coordination** (prevent duplicate cancellations)
+
+## Lock Patterns
+
+### 1. Simple Distributed Lock
+
+```python
+import redis
+from redis.lock import Lock
+
+redis_client = redis.Redis(host='localhost', port=6379, decode_responses=True)
+
+# Acquire lock
+lock_key = f"resource:lock:{resource_id}"
+with Lock(redis_client, lock_key, timeout=10):
+    # Critical section - only one process executes this
+    perform_critical_operation()
+    # Lock automatically released
+```
+
+### 2. Set-If-Not-Exists (SETNX)
+
+```python
+# Try to acquire lock
+acquired = redis_client.set(
+    "lock:key",
+    "locked",
+    nx=True,  # Only set if not exists
+    ex=60     # Expire after 60 seconds
+)
+
+if acquired:
+    try:
+        # Do work
+        perform_operation()
+    finally:
+        # Release lock
+        redis_client.delete("lock:key")
+else:
+    # Lock already held
+    print("Resource is locked")
+```
+
+### 3. Lock with Counter Pattern
+
+**Problem**: Too many concurrent updates causing contention
+
+**Solution**: Use counter to throttle updates
+
+```python
+def update_with_throttling(resource_id):
+    count_lock_key = f"update:count:lock:{resource_id}"
+    count_key = f"update:count:{resource_id}"
+    
+    # Check counter
+    with Lock(redis_client, count_lock_key, timeout=5):
+        current_count = int(redis_client.get(count_key) or 0)
+        
+        if current_count > 1:
+            return  # Too many pending, skip
+        
+        # Increment counter
+        redis_client.setex(count_key, 3600, current_count + 1)
+    
+    # Perform update
+    update_lock_key = f"update:lock:{resource_id}"
+    try:
+        with Lock(redis_client, update_lock_key, timeout=30):
+            # Critical update operation
+            database.update(resource_id)
+    finally:
+        # Decrement counter
+        with Lock(redis_client, count_lock_key, timeout=5):
+            current_count = int(redis_client.get(count_key) or 0)
+            if current_count > 0:
+                redis_client.setex(count_key, 3600, current_count - 1)
+```
+
+**Used in**: [Job Manager Status Updates](03-job-manager.mdc#status-updates-with-locking)
+
+## Job Processing Lock Strategies
+
+### Message Deduplication
+
+**Purpose**: Prevent duplicate processing of same message
+
+```python
+def process_with_deduplication(message_id: str):
+    lock_key = f"processor:message:{message_id}"
+    
+    # Try to acquire lock (TTL = max job duration)
+    acquired = redis_client.set(
+        lock_key,
+        "processing",
+        nx=True,
+        ex=60  # 60 seconds
+    )
+    
+    if not acquired:
+        # Already processed or processing
+        return True
+    
+    # First time seeing this message
+    try:
+        process_message()
+    except Exception:
+        # On error, could delete lock to allow retry
+        redis_client.delete(lock_key)
+        raise
+```
+
+**TTL Considerations**:
+- Set TTL >= maximum job duration
+- Too short: Duplicate processing
+- Too long: Memory waste
+
+### Status Update Lock
+
+**Purpose**: Serialize status updates for same job
+
+```python
+def update_job_status_safe(job_id: UUID, new_status: JobStatus):
+    lock_key = f"job:update:lock:{job_id}"
+    
+    with Lock(redis_client, lock_key, timeout=30):
+        # Read current job
+        job = database.get(job_id)
+        
+        # Apply business logic
+        if can_transition(job.status, new_status):
+            job.status = new_status
+            job.updated_at = datetime.utcnow()
+            database.save(job)
+```
+
+### Cancellation Lock
+
+**Purpose**: Prevent concurrent cancellation attempts
+
+```python
+def cancel_job_safe(job_id: UUID) -> bool:
+    cancel_lock_key = f"job:cancel:lock:{job_id}"
+    cancel_status_key = f"job:cancel:status:{job_id}"
+    
+    # Check if already cancelling
+    with Lock(redis_client, cancel_lock_key, timeout=10):
+        is_cancelling = redis_client.get(cancel_status_key)
+        if is_cancelling:
+            return False  # Already being cancelled
+        
+        # Mark as cancelling
+        redis_client.setex(cancel_status_key, 3600, "true")
+    
+    try:
+        # Perform cancellation
+        cancel_job_and_children(job_id)
+        return True
+    finally:
+        # Clean up flag
+        with Lock(redis_client, cancel_lock_key, timeout=10):
+            redis_client.delete(cancel_status_key)
+```
+
+## Namespace Pattern
+
+**Purpose**: Isolate keys by application/module
+
+```python
+class RedisNamespace:
+    def __init__(self, redis_client: redis.Redis, namespace: str):
+        self.redis = redis_client
+        self.namespace = namespace
+    
+    def key(self, *parts) -> str:
+        """Generate namespaced key"""
+        return f"{self.namespace}:" + ":".join(str(p) for p in parts)
+    
+    def set(self, key: str, value, ttl: int = None):
+        """Set value with namespace"""
+        namespaced_key = self.key(key)
+        if ttl:
+            self.redis.setex(namespaced_key, ttl, value)
+        else:
+            self.redis.set(namespaced_key, value)
+    
+    def get(self, key: str, type_class=str):
+        """Get value with namespace"""
+        namespaced_key = self.key(key)
+        value = self.redis.get(namespaced_key)
+        if value and type_class != str:
+            return type_class(value)
+        return value
+    
+    def lock(self, key: str, timeout: int = 10) -> Lock:
+        """Get lock with namespace"""
+        return Lock(self.redis, self.key(key), timeout=timeout)
+
+# Usage
+job_cache = RedisNamespace(redis_client, "JOB_MANAGER")
+
+# Automatically namespaced: "JOB_MANAGER:update:lock:a1b2c3"
+with job_cache.lock(f"update:lock:{job_id}"):
+    update_job()
+```
+
+## Lock Expiration (TTL)
+
+### Why TTL is Critical
+
+❌ **Without TTL**: Deadlock if process crashes while holding lock
+
+✅ **With TTL**: Lock auto-releases after timeout
+
+```python
+# BAD: No expiration
+redis_client.set("lock:key", "locked")  # Never expires!
+# If process crashes, lock held forever
+
+# GOOD: With expiration
+redis_client.setex("lock:key", 60, "locked")  # Expires in 60s
+# Lock auto-released even if process crashes
+```
+
+### Choosing TTL
+
+```python
+class LockTTL:
+    """Common TTL values"""
+    SHORT = 10      # 10 seconds - quick operations
+    MEDIUM = 60     # 1 minute - normal operations
+    LONG = 300      # 5 minutes - slow operations
+    EXTENDED = 3600 # 1 hour - counters, flags
+```
+
+**Guidelines**:
+- TTL ≥ 2x expected operation time
+- Add buffer for slow operations
+- Use EXTENDED for counters (not actual locks)
+
+## Redlock Algorithm (Optional)
+
+**For high-availability setups with Redis Cluster**
+
+```python
+from redlock import Redlock
+
+# Multiple Redis instances
+redis_instances = [
+    {"host": "redis1", "port": 6379},
+    {"host": "redis2", "port": 6379},
+    {"host": "redis3", "port": 6379},
+]
+
+dlm = Redlock(redis_instances)
+
+# Acquire lock across multiple instances
+lock = dlm.lock("resource:lock:123", 1000)  # 1 second TTL
+
+if lock:
+    try:
+        # Critical section
+        perform_operation()
+    finally:
+        dlm.unlock(lock)
+else:
+    print("Failed to acquire lock")
+```
+
+## Connection Pooling
+
+```python
+from redis import ConnectionPool, Redis
+
+# Create pool
+pool = ConnectionPool(
+    host='localhost',
+    port=6379,
+    max_connections=50,
+    decode_responses=True
+)
+
+# Use pool
+redis_client = Redis(connection_pool=pool)
+
+# All clients share the same pool
+client1 = Redis(connection_pool=pool)
+client2 = Redis(connection_pool=pool)
+```
+
+## Error Handling
+
+### Lock Acquisition Timeout
+
+```python
+from redis.lock import LockError
+
+try:
+    with Lock(redis_client, "lock:key", timeout=5, blocking_timeout=3):
+        # Wait up to 3 seconds to acquire lock
+        perform_operation()
+except LockError:
+    # Failed to acquire lock within timeout
+    logger.warning("Could not acquire lock, skipping operation")
+```
+
+### Connection Failures
+
+```python
+from redis.exceptions import ConnectionError, TimeoutError
+
+def safe_lock_operation(redis_client, lock_key):
+    try:
+        with Lock(redis_client, lock_key, timeout=10):
+            perform_operation()
+    except (ConnectionError, TimeoutError) as e:
+        logger.error(f"Redis connection failed: {e}")
+        # Fallback: proceed without lock (risky) or fail gracefully
+        raise
+```
+
+## Monitoring
+
+### Lock Metrics
+
+```python
+from prometheus_client import Counter, Histogram
+import time
+
+lock_acquisitions = Counter(
+    "redis_lock_acquisitions_total",
+    "Total lock acquisitions",
+    ["lock_name", "result"]
+)
+
+lock_wait_time = Histogram(
+    "redis_lock_wait_seconds",
+    "Time waiting for lock",
+    ["lock_name"]
+)
+
+def monitored_lock(redis_client, lock_key):
+    start = time.time()
+    
+    try:
+        with Lock(redis_client, lock_key, timeout=10):
+            wait_time = time.time() - start
+            lock_wait_time.labels(lock_name=lock_key).observe(wait_time)
+            lock_acquisitions.labels(lock_name=lock_key, result="success").inc()
+            
+            yield
+    except LockError:
+        lock_acquisitions.labels(lock_name=lock_key, result="failed").inc()
+        raise
+```
+
+### Dead Lock Detection
+
+```python
+def find_stuck_locks(redis_client, pattern="lock:*"):
+    """Find locks that might be stuck"""
+    cursor = 0
+    stuck_locks = []
+    
+    while True:
+        cursor, keys = redis_client.scan(cursor, match=pattern, count=100)
+        
+        for key in keys:
+            ttl = redis_client.ttl(key)
+            if ttl == -1:  # No expiration set
+                stuck_locks.append(key)
+        
+        if cursor == 0:
+            break
+    
+    return stuck_locks
+```
+
+## Best Practices
+
+### ✅ DO
+
+- Always set TTL on locks
+- Use try-finally to release locks
+- Choose TTL ≥ 2x operation time
+- Use namespaces to isolate keys
+- Monitor lock contention
+- Handle lock acquisition failures
+- Use connection pooling
+
+### ❌ DON'T
+
+- Create locks without TTL
+- Hold locks longer than necessary
+- Ignore lock acquisition failures
+- Use locks for non-critical operations
+- Forget to release locks on error
+- Use same key for different purposes
+
+## Troubleshooting
+
+### Issue: Deadlock
+**Symptoms**: Process hangs indefinitely
+**Cause**: Lock without TTL, crashed process
+**Solution**: Always use TTL, find stuck locks
+
+### Issue: Duplicate Processing
+**Symptoms**: Same job processed twice
+**Cause**: TTL too short, lock expired before completion
+**Solution**: Increase TTL to match job duration
+
+### Issue: High Lock Contention
+**Symptoms**: Many processes waiting for locks
+**Cause**: Lock held too long, too many updates
+**Solution**: Optimize critical section, use counter pattern
+
+## Testing
+
+```python
+@pytest.fixture
+def redis_client():
+    """Test Redis client"""
+    import fakeredis
+    return fakeredis.FakeRedis(decode_responses=True)
+
+def test_lock_prevents_concurrent_access(redis_client):
+    results = []
+    
+    def worker(i):
+        with Lock(redis_client, "test:lock", timeout=1):
+            results.append(i)
+            time.sleep(0.1)  # Simulate work
+    
+    # Run concurrently
+    import threading
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    
+    # Only one at a time
+    assert len(results) == 5
+```
+
+## Next Steps
+- **Write tests**: [Testing Guide](08-testing.mdc)
+- **Deploy**: [Config & Deployment](09-config-deployment.mdc)

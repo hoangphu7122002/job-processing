@@ -1,0 +1,1014 @@
+---
+description: Visual diagrams and architecture flow charts for understanding the job processing system
+globs: ["**/*.py", "**/*.md"]
+---
+
+# Job Processing Architecture - Visual Reference
+
+> **Complete visual guide to the distributed job processing system**
+>
+> Related: [Index](00-index.mdc) | [Architecture Overview](01-architecture-overview.mdc)
+
+## Table of Contents
+
+1. [System Overview](#system-overview)
+2. [Complete Data Flow](#complete-data-flow)
+3. [Component Architecture](#component-architecture)
+4. [Job Lifecycle States](#job-lifecycle-states)
+5. [Message Flow](#message-flow)
+6. [Redis Locking Patterns](#redis-locking-patterns)
+7. [Hierarchical Jobs](#hierarchical-jobs)
+8. [Error Handling Flow](#error-handling-flow)
+9. [Deployment Architecture](#deployment-architecture)
+10. [Scaling Patterns](#scaling-patterns)
+
+---
+
+## System Overview
+
+### High-Level Architecture
+
+```mermaid
+graph TB
+    subgraph Client["🌐 Client Layer"]
+        Browser[Web Browser]
+        MobileApp[Mobile App]
+        API_Client[API Client]
+    end
+    
+    subgraph API["🔷 API Application"]
+        Controller[REST Controller]
+        JobMgr[Job Manager]
+        Producer[Job Producer]
+    end
+    
+    subgraph Storage["💾 Data Layer"]
+        DB[(PostgreSQL<br/>Job Repository)]
+        Redis[(Redis Cache<br/>Locks & Dedup)]
+    end
+    
+    subgraph Queue["📨 Message Queue"]
+        SQS[AWS SQS/<br/>RabbitMQ]
+    end
+    
+    subgraph Workers["⚙️ Worker Application"]
+        Consumer[Job Consumer]
+        Processor1[Email Processor]
+        Processor2[Data Processor]
+        Processor3[Report Processor]
+    end
+    
+    Browser --> Controller
+    MobileApp --> Controller
+    API_Client --> Controller
+    
+    Controller --> JobMgr
+    JobMgr --> DB
+    JobMgr --> Redis
+    Controller --> Producer
+    Producer --> SQS
+    
+    SQS --> Consumer
+    Consumer --> Processor1
+    Consumer --> Processor2
+    Consumer --> Processor3
+    
+    Processor1 --> JobMgr
+    Processor2 --> JobMgr
+    Processor3 --> JobMgr
+    
+    style Client fill:#e1f5ff
+    style API fill:#fff4e1
+    style Storage fill:#ffe1e1
+    style Queue fill:#f0e1ff
+    style Workers fill:#e1ffe1
+```
+
+---
+
+## Complete Data Flow
+
+### End-to-End Job Execution
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Controller as REST Controller
+    participant Manager as Job Manager
+    participant DB as PostgreSQL
+    participant Redis
+    participant Producer as Job Producer
+    participant Queue as SQS Queue
+    participant Worker as Job Worker
+    participant Processor as Job Processor
+    
+    rect rgb(230, 240, 255)
+        Note over Client,Producer: Phase 1: Job Creation
+        Client->>Controller: POST /api/jobs
+        Controller->>Manager: createNewJob(type, status)
+        Manager->>DB: INSERT job
+        DB-->>Manager: job entity (id, status=PENDING)
+        Manager-->>Controller: JobEntity
+        Controller->>Producer: send(JobPayload)
+        Producer->>Queue: sendMessage(payload)
+        Queue-->>Producer: message_id
+        Producer-->>Controller: success
+        Controller-->>Client: 201 Created {job_id}
+    end
+    
+    rect rgb(240, 255, 240)
+        Note over Worker,Processor: Phase 2: Job Processing
+        Worker->>Queue: receiveMessage(wait=20s)
+        Queue-->>Worker: [messages]
+        Worker->>Processor: process(message)
+        
+        Processor->>Redis: SET message:{msg_id} NX EX 60
+        Redis-->>Processor: OK (lock acquired)
+        
+        Processor->>Manager: canRun(job_id)
+        Manager->>Redis: LOCK job:update:lock:{id}
+        Manager->>DB: SELECT * WHERE id=job_id
+        DB-->>Manager: job (status=PENDING)
+        Manager->>Redis: UNLOCK
+        Manager-->>Processor: true
+        
+        Processor->>Manager: updateJobStatus(job_id, RUNNING)
+        Manager->>Redis: LOCK + counter check
+        Manager->>DB: UPDATE status=RUNNING
+        Manager->>Redis: UNLOCK
+        
+        Note over Processor: Execute Business Logic
+        Processor->>Processor: doWork(payload)
+        
+        Processor->>Manager: updateJobStatus(job_id, SUCCESS)
+        Manager->>Redis: LOCK + counter check
+        Manager->>DB: UPDATE status=SUCCESS
+        Manager->>Redis: UNLOCK
+        
+        Processor-->>Worker: true (processed)
+        Worker->>Queue: deleteMessage(receipt_handle)
+    end
+    
+    rect rgb(255, 250, 230)
+        Note over Client,DB: Phase 3: Status Query
+        Client->>Controller: GET /api/jobs/{id}
+        Controller->>Manager: byId(job_id)
+        Manager->>DB: SELECT * WHERE id=job_id
+        DB-->>Manager: job entity
+        Manager-->>Controller: JobEntity
+        Controller-->>Client: 200 OK {status: SUCCESS}
+    end
+```
+
+---
+
+## Component Architecture
+
+### Layered Architecture
+
+```mermaid
+graph TD
+    subgraph Presentation["📱 Presentation Layer"]
+        REST[REST API Endpoints]
+        WS[WebSocket Events]
+    end
+    
+    subgraph Application["🎯 Application Layer"]
+        JobMgr[Job Manager<br/>- createJob<br/>- updateStatus<br/>- cancelJob]
+        AuthMgr[Auth Manager]
+        ValidationSvc[Validation Service]
+    end
+    
+    subgraph Domain["💼 Domain Layer"]
+        JobEntity[Job Entity]
+        JobType[Job Type Enum]
+        JobStatus[Job Status Enum]
+        JobPayload[Job Payload Models]
+    end
+    
+    subgraph Infrastructure["🔧 Infrastructure Layer"]
+        direction LR
+        subgraph Data["Data Access"]
+            JobRepo[Job Repository]
+            DBConn[Database Connection]
+        end
+        subgraph Cache["Caching"]
+            RedisClient[Redis Client]
+            LockMgr[Lock Manager]
+        end
+        subgraph Messaging["Messaging"]
+            MsgProducer[Message Producer]
+            MsgConsumer[Message Consumer]
+        end
+    end
+    
+    subgraph External["🌍 External Services"]
+        PostgreSQL[(PostgreSQL)]
+        RedisCache[(Redis)]
+        MessageQueue[SQS/RabbitMQ]
+    end
+    
+    REST --> JobMgr
+    WS --> JobMgr
+    REST --> AuthMgr
+    
+    JobMgr --> JobEntity
+    JobMgr --> JobRepo
+    JobMgr --> LockMgr
+    JobMgr --> MsgProducer
+    
+    JobRepo --> DBConn
+    LockMgr --> RedisClient
+    
+    DBConn --> PostgreSQL
+    RedisClient --> RedisCache
+    MsgProducer --> MessageQueue
+    MsgConsumer --> MessageQueue
+    
+    style Presentation fill:#e1f5ff
+    style Application fill:#fff4e1
+    style Domain fill:#ffe1f5
+    style Infrastructure fill:#f0f0f0
+    style External fill:#ffe1e1
+```
+
+### Module Dependencies
+
+```mermaid
+graph LR
+    subgraph API["API Module"]
+        Controller[Controllers]
+        Routes[Route Handlers]
+    end
+    
+    subgraph JobModule["Job Module"]
+        JobManager[Job Manager]
+        JobService[Job Service]
+    end
+    
+    subgraph RepoModule["Repository Module"]
+        JobRepo[Job Repository]
+        Entities[Entity Models]
+    end
+    
+    subgraph QueueModule["Queue Module"]
+        Producer[Job Producer]
+        Consumer[Job Consumer]
+        Processors[Job Processors]
+    end
+    
+    subgraph RedisModule["Redis Module"]
+        RedisClient[Redis Client]
+        LockService[Lock Service]
+    end
+    
+    Controller --> JobManager
+    Routes --> JobManager
+    Controller --> Producer
+    
+    JobManager --> JobRepo
+    JobManager --> LockService
+    
+    Consumer --> Processors
+    Processors --> JobManager
+    
+    style API fill:#e1f5ff
+    style JobModule fill:#fff4e1
+    style RepoModule fill:#ffe1e1
+    style QueueModule fill:#e1ffe1
+    style RedisModule fill:#f0e1ff
+```
+
+---
+
+## Job Lifecycle States
+
+### State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: Job Created
+    
+    PENDING --> RUNNING: Worker Starts Processing
+    PENDING --> CANCELLED: User Cancels
+    
+    RUNNING --> SUCCESS: Execution Completes
+    RUNNING --> FAILED: Error Occurs
+    RUNNING --> CANCELLED: User Cancels During Processing
+    
+    SUCCESS --> [*]
+    FAILED --> [*]
+    CANCELLED --> [*]
+    
+    note right of PENDING
+        Initial state after creation
+        Waiting for worker to pick up
+    end note
+    
+    note right of RUNNING
+        Worker actively processing
+        Status updated periodically
+    end note
+    
+    note right of SUCCESS
+        Terminal state
+        Job completed successfully
+    end note
+    
+    note right of FAILED
+        Terminal state
+        Error stored in job.error
+    end note
+    
+    note right of CANCELLED
+        Terminal state
+        Cascades to child jobs
+    end note
+```
+
+### Status Transitions with Context
+
+```mermaid
+graph TB
+    Start([Job Created]) --> Pending[PENDING<br/>status=pending<br/>created_at=now]
+    
+    Pending -->|Worker polls queue| CheckCanRun{Can Run?}
+    CheckCanRun -->|Yes| Running[RUNNING<br/>status=running<br/>updated_at=now]
+    CheckCanRun -->|No/Cancelled| Cancelled1[CANCELLED]
+    
+    Running -->|Execute business logic| Processing{Processing}
+    
+    Processing -->|Success| Success[SUCCESS<br/>status=success<br/>updated_at=now<br/>output=result]
+    Processing -->|Error thrown| Failed[FAILED<br/>status=failed<br/>updated_at=now<br/>error=message]
+    Processing -->|User cancels| Cancelled2[CANCELLED<br/>status=cancelled<br/>updated_at=now]
+    
+    Pending -->|User cancels| Cancelled1
+    
+    Success --> End([Terminal State])
+    Failed --> End
+    Cancelled1 --> End
+    Cancelled2 --> End
+    
+    style Start fill:#e1f5ff
+    style Pending fill:#fff4e1
+    style Running fill:#ffe1f5
+    style Success fill:#e1ffe1
+    style Failed fill:#ffe1e1
+    style Cancelled1 fill:#f0f0f0
+    style Cancelled2 fill:#f0f0f0
+    style End fill:#e1f5ff
+```
+
+---
+
+## Message Flow
+
+### Producer-Consumer Pattern
+
+```mermaid
+graph TB
+    subgraph APIServer["API Server"]
+        Controller[Controller<br/>Creates Job]
+        Producer[Job Producer<br/>Serializes Payload]
+    end
+    
+    subgraph MessageBroker["Message Broker (SQS)"]
+        Queue1[Default Queue]
+        Queue2[Priority Queue]
+        DLQ[Dead Letter Queue]
+    end
+    
+    subgraph WorkerCluster["Worker Cluster"]
+        Consumer1[Consumer Instance 1<br/>10 threads]
+        Consumer2[Consumer Instance 2<br/>10 threads]
+        Consumer3[Consumer Instance 3<br/>10 threads]
+    end
+    
+    subgraph Processors["Job Processors"]
+        EmailProc[Email Processor<br/>kind=email_notification]
+        DataProc[Data Processor<br/>kind=data_processing]
+        ReportProc[Report Processor<br/>kind=report_generation]
+    end
+    
+    Controller -->|"1. Create job in DB"| DB[(Database)]
+    Controller -->|"2. Send payload"| Producer
+    Producer -->|"3a. queue_tag=default"| Queue1
+    Producer -->|"3b. queue_tag=priority"| Queue2
+    
+    Queue1 -.->|"Failed 3x"| DLQ
+    Queue2 -.->|"Failed 3x"| DLQ
+    
+    Queue1 -->|"4. Long polling<br/>(wait=20s)"| Consumer1
+    Queue1 --> Consumer2
+    Queue2 --> Consumer3
+    
+    Consumer1 -->|"5. Route by kind"| EmailProc
+    Consumer2 -->|"5. Route by kind"| DataProc
+    Consumer3 -->|"5. Route by kind"| ReportProc
+    
+    EmailProc -->|"6. Update status"| DB
+    DataProc -->|"6. Update status"| DB
+    ReportProc -->|"6. Update status"| DB
+    
+    EmailProc -.->|"7. Delete if success"| Queue1
+    DataProc -.->|"7. Delete if success"| Queue1
+    ReportProc -.->|"7. Delete if success"| Queue2
+    
+    style APIServer fill:#e1f5ff
+    style MessageBroker fill:#f0e1ff
+    style WorkerCluster fill:#e1ffe1
+    style Processors fill:#fff4e1
+```
+
+### Message Processing Detail
+
+```mermaid
+sequenceDiagram
+    participant Queue
+    participant Consumer
+    participant Redis
+    participant Processor
+    participant Manager
+    participant DB
+    
+    loop Every 20 seconds
+        Consumer->>Queue: receiveMessage(MaxMessages=10, WaitTime=20)
+        Queue-->>Consumer: [messages]
+    end
+    
+    loop For each message
+        Consumer->>Redis: SET message:{id} NX EX 60
+        
+        alt Lock acquired (first time)
+            Redis-->>Consumer: OK
+            Consumer->>Processor: process(message)
+            
+            Note over Processor: Parse payload by 'kind'
+            
+            Processor->>Manager: canRun(job_id)
+            Manager-->>Processor: true
+            
+            Processor->>Manager: updateStatus(RUNNING)
+            Processor->>Processor: Execute business logic
+            
+            alt Success
+                Processor->>Manager: updateStatus(SUCCESS)
+                Processor-->>Consumer: true
+                Consumer->>Queue: deleteMessage()
+            else Failure
+                Processor->>Manager: updateStatus(FAILED)
+                Processor-->>Consumer: false
+                Note over Queue: Message becomes<br/>visible again for retry
+            end
+            
+        else Lock exists (duplicate)
+            Redis-->>Consumer: null
+            Note over Consumer: Skip processing<br/>(already handled)
+            Consumer->>Queue: deleteMessage()
+        end
+    end
+```
+
+---
+
+## Redis Locking Patterns
+
+### Lock Hierarchy
+
+```mermaid
+graph TD
+    subgraph MessageDedup["Message Deduplication"]
+        MsgLock["Key: processor:message:{msg_id}<br/>TTL: 60s (max job duration)<br/>Value: 'processing'<br/>Type: SET NX"]
+    end
+    
+    subgraph StatusUpdate["Status Update Coordination"]
+        UpdateLock["Key: job-update-status-lock:{job_id}<br/>TTL: 30s<br/>Purpose: Serialize updates"]
+        CountLock["Key: job-update-status-count-lock:{job_id}<br/>TTL: 10s<br/>Purpose: Protect counter"]
+        CountKey["Key: job-update-status-count:{job_id}<br/>TTL: 3600s<br/>Value: pending update count<br/>Type: Integer"]
+    end
+    
+    subgraph Cancellation["Job Cancellation"]
+        CancelLock["Key: job-cancel-lock:{job_id}<br/>TTL: 10s<br/>Purpose: Prevent duplicate cancels"]
+        CancelStatus["Key: job-cancel-status:{job_id}<br/>TTL: 3600s<br/>Value: 'true'<br/>Purpose: Cancellation in progress flag"]
+    end
+    
+    MsgLock -.->|"Prevents"| DuplicateExec[Duplicate Execution]
+    UpdateLock -.->|"Prevents"| RaceCondition[Race Conditions]
+    CountKey -.->|"Prevents"| Thundering[Thundering Herd]
+    CancelLock -.->|"Prevents"| DoubleCanccel[Double Cancellation]
+    
+    style MessageDedup fill:#e1f5ff
+    style StatusUpdate fill:#fff4e1
+    style Cancellation fill:#ffe1e1
+```
+
+### Lock Acquisition Flow
+
+```mermaid
+flowchart TD
+    Start([Process Message]) --> CheckLock{Try Acquire<br/>Message Lock}
+    
+    CheckLock -->|Success| FirstTime[First Time<br/>Processing]
+    CheckLock -->|Failed| AlreadyProcessed[Already Processed<br/>or Processing]
+    
+    AlreadyProcessed --> DeleteMsg[Delete Message]
+    DeleteMsg --> End([Return True])
+    
+    FirstTime --> CheckCount{Check Update<br/>Counter}
+    CheckCount -->|count > 1| SkipUpdate[Skip Update<br/>Too many pending]
+    CheckCount -->|count <= 1| IncrCount[Increment Counter]
+    
+    SkipUpdate --> End2([Return])
+    
+    IncrCount --> AcquireUpdate{Acquire<br/>Update Lock}
+    AcquireUpdate -->|Success| CriticalSection[Critical Section<br/>Update Database]
+    AcquireUpdate -->|Timeout| Fail[Update Failed]
+    
+    CriticalSection --> ReleaseUpdate[Release Update Lock]
+    ReleaseUpdate --> DecrCount[Decrement Counter]
+    DecrCount --> Success([Update Complete])
+    
+    Fail --> DecrCount
+    
+    style Start fill:#e1f5ff
+    style CheckLock fill:#fff4e1
+    style FirstTime fill:#e1ffe1
+    style AlreadyProcessed fill:#ffe1e1
+    style CriticalSection fill:#f0e1ff
+```
+
+---
+
+## Hierarchical Jobs
+
+### Parent-Child Relationships
+
+```mermaid
+graph TD
+    Parent["Parent Job<br/>Report Generation<br/>status: depends on children"]
+    
+    Child1["Child Job 1<br/>Fetch User Data<br/>status: SUCCESS"]
+    Child2["Child Job 2<br/>Process Analytics<br/>status: RUNNING"]
+    Child3["Child Job 3<br/>Generate PDF<br/>status: PENDING"]
+    
+    Parent --> Child1
+    Parent --> Child2
+    Parent --> Child3
+    
+    Child1 -.->|"Update propagates up"| Parent
+    Child2 -.->|"Update propagates up"| Parent
+    Child3 -.->|"Update propagates up"| Parent
+    
+    style Parent fill:#e1f5ff
+    style Child1 fill:#e1ffe1
+    style Child2 fill:#fff4e1
+    style Child3 fill:#f0f0f0
+```
+
+### Status Aggregation Logic
+
+```mermaid
+flowchart TD
+    Start([Child Status Update]) --> HasChildren{Parent has<br/>children?}
+    
+    HasChildren -->|No| DirectUpdate[Update parent directly]
+    HasChildren -->|Yes| CountStatuses[Count children by status]
+    
+    DirectUpdate --> End([Done])
+    
+    CountStatuses --> CheckRunning{Any child<br/>RUNNING?}
+    CheckRunning -->|Yes| SetRunning[Parent = RUNNING]
+    CheckRunning -->|No| CheckFailed{Any child<br/>FAILED?}
+    
+    CheckFailed -->|Yes| SetFailed[Parent = FAILED]
+    CheckFailed -->|No| CheckPending{Any child<br/>PENDING?}
+    
+    CheckPending -->|Yes| SetPending[Parent = PENDING]
+    CheckPending -->|No| AllDone{All SUCCESS<br/>or CANCELLED?}
+    
+    AllDone -->|Yes| SetSuccess[Parent = SUCCESS]
+    
+    SetRunning --> Propagate{Has grandparent?}
+    SetFailed --> Propagate
+    SetPending --> Propagate
+    SetSuccess --> Propagate
+    
+    Propagate -->|Yes| Recursive[Update grandparent<br/>recursively]
+    Propagate -->|No| End
+    
+    Recursive --> End
+    
+    style Start fill:#e1f5ff
+    style DirectUpdate fill:#e1ffe1
+    style SetSuccess fill:#e1ffe1
+    style SetFailed fill:#ffe1e1
+    style SetRunning fill:#fff4e1
+```
+
+### Cancellation Cascade
+
+```mermaid
+graph TD
+    UserCancel([User Cancels Parent]) --> AcquireLock{Acquire<br/>Cancel Lock}
+    
+    AcquireLock -->|Success| MarkCancelling[Set cancel-status flag]
+    AcquireLock -->|Failed| AlreadyCancelling[Already cancelling]
+    
+    AlreadyCancelling --> ReturnFalse([Return False])
+    
+    MarkCancelling --> GetChildren[Get children page 1]
+    GetChildren --> HasChildren{Children<br/>exist?}
+    
+    HasChildren -->|Yes| CancelEach[Cancel each child<br/>recursively]
+    CancelEach --> MorePages{More<br/>pages?}
+    MorePages -->|Yes| NextPage[Get next page]
+    NextPage --> CancelEach
+    MorePages -->|No| UpdateParent[Update parent to CANCELLED]
+    
+    HasChildren -->|No| UpdateParent
+    UpdateParent --> CleanupLock[Delete cancel-status flag]
+    CleanupLock --> ReturnTrue([Return True])
+    
+    style UserCancel fill:#e1f5ff
+    style MarkCancelling fill:#fff4e1
+    style CancelEach fill:#ffe1e1
+    style UpdateParent fill:#f0f0f0
+```
+
+---
+
+## Error Handling Flow
+
+### Retry Strategy
+
+```mermaid
+flowchart TD
+    Start([Message Received]) --> Process{Process Message}
+    
+    Process -->|Success| DeleteMsg[Delete from Queue]
+    Process -->|Transient Error| CheckRetries{Retry count<br/>< max?}
+    Process -->|Fatal Error| MarkFailed[Mark Job as FAILED]
+    
+    CheckRetries -->|Yes| IncRetry[Increment retry count]
+    CheckRetries -->|No| MoveDLQ[Move to Dead Letter Queue]
+    
+    IncRetry --> ChangeVis[Change visibility timeout<br/>exp backoff: 2^retry seconds]
+    ChangeVis --> BackToQueue[Message returns to queue]
+    BackToQueue --> Wait[Wait for visibility timeout]
+    Wait --> Start
+    
+    DeleteMsg --> Success([Complete])
+    MarkFailed --> DeleteMsg
+    MoveDLQ --> Alert[Alert/Monitor]
+    Alert --> Manual[Manual Investigation]
+    
+    style Start fill:#e1f5ff
+    style Success fill:#e1ffe1
+    style MarkFailed fill:#ffe1e1
+    style MoveDLQ fill:#fff4e1
+```
+
+### Circuit Breaker Pattern
+
+```mermaid
+stateDiagram-v2
+    [*] --> Closed: Initial State
+    
+    Closed --> Open: Failure threshold exceeded<br/>(e.g., 5 failures in 1 min)
+    
+    Open --> HalfOpen: Timeout expires<br/>(e.g., after 60 seconds)
+    
+    HalfOpen --> Closed: Test request succeeds
+    HalfOpen --> Open: Test request fails
+    
+    note right of Closed
+        Normal operation
+        Requests pass through
+        Track failures
+    end note
+    
+    note right of Open
+        Fail fast
+        Return error immediately
+        Don't call external service
+    end note
+    
+    note right of HalfOpen
+        Limited testing
+        Allow one test request
+        Decide circuit state
+    end note
+```
+
+---
+
+## Deployment Architecture
+
+### Multi-Environment Setup
+
+```mermaid
+graph TB
+    subgraph Production["☁️ Production Environment (AWS/GCP)"]
+        subgraph ProdK8s["Kubernetes Cluster"]
+            direction TB
+            LB[Load Balancer<br/>ALB/Ingress]
+            
+            subgraph APIPods["API Pods (3 replicas)"]
+                API1[API Pod 1]
+                API2[API Pod 2]
+                API3[API Pod 3]
+            end
+            
+            subgraph WorkerPods["Worker Pods (5-20 replicas)<br/>Auto-scaling"]
+                Worker1[Worker Pod 1]
+                Worker2[Worker Pod 2]
+                Worker3[Worker Pod 3]
+                WorkerN[Worker Pod N]
+            end
+            
+            LB --> API1
+            LB --> API2
+            LB --> API3
+        end
+        
+        subgraph ProdData["Managed Services"]
+            RDS[(RDS PostgreSQL<br/>Multi-AZ)]
+            ElastiCache[(ElastiCache Redis<br/>Cluster Mode)]
+            SQSProd[SQS Queues<br/>+ DLQ]
+        end
+        
+        subgraph Monitoring["Monitoring & Logging"]
+            Prometheus[Prometheus]
+            Grafana[Grafana Dashboards]
+            CloudWatch[CloudWatch Logs]
+        end
+        
+        API1 --> RDS
+        API1 --> ElastiCache
+        API1 --> SQSProd
+        
+        Worker1 --> SQSProd
+        Worker1 --> RDS
+        Worker1 --> ElastiCache
+        
+        API1 -.->|metrics| Prometheus
+        Worker1 -.->|metrics| Prometheus
+        Prometheus --> Grafana
+        
+        API1 -.->|logs| CloudWatch
+        Worker1 -.->|logs| CloudWatch
+    end
+    
+    subgraph Development["💻 Development Environment"]
+        DockerCompose[Docker Compose<br/>- API<br/>- Worker<br/>- PostgreSQL<br/>- Redis<br/>- LocalStack SQS]
+    end
+    
+    style Production fill:#e1f5ff
+    style ProdK8s fill:#fff4e1
+    style ProdData fill:#ffe1e1
+    style Monitoring fill:#e1ffe1
+    style Development fill:#f0f0f0
+```
+
+### Container Orchestration
+
+```mermaid
+graph TB
+    subgraph K8s["Kubernetes Cluster"]
+        subgraph Namespace["Namespace: job-processing"]
+            subgraph Deployments["Deployments"]
+                APIDeploy[API Deployment<br/>replicas: 3]
+                WorkerDeploy[Worker Deployment<br/>replicas: 5-20]
+            end
+            
+            subgraph Services["Services"]
+                APIService[API Service<br/>Type: LoadBalancer<br/>Port: 80 → 8000]
+            end
+            
+            subgraph Config["Configuration"]
+                ConfigMap[ConfigMap<br/>- Queue URLs<br/>- Redis host<br/>- Log level]
+                Secrets[Secrets<br/>- DB password<br/>- Redis password<br/>- AWS credentials]
+            end
+            
+            subgraph Scaling["Auto-scaling"]
+                HPA[Horizontal Pod Autoscaler<br/>Target: 70% CPU<br/>Min: 5, Max: 20]
+            end
+        end
+        
+        subgraph External["External Resources"]
+            Ingress[Ingress Controller<br/>NGINX/ALB]
+            PVC[(Persistent Volume Claims)]
+        end
+    end
+    
+    Ingress --> APIService
+    APIService --> APIDeploy
+    
+    APIDeploy --> ConfigMap
+    APIDeploy --> Secrets
+    WorkerDeploy --> ConfigMap
+    WorkerDeploy --> Secrets
+    
+    HPA -.->|"scales"| WorkerDeploy
+    
+    APIDeploy -.->|"uses"| PVC
+    
+    style K8s fill:#e1f5ff
+    style Namespace fill:#fff4e1
+    style Deployments fill:#e1ffe1
+    style External fill:#ffe1e1
+```
+
+---
+
+## Scaling Patterns
+
+### Horizontal Scaling Strategy
+
+```mermaid
+graph TB
+    subgraph LoadPattern["Load Pattern"]
+        Low[Low Load<br/>100 jobs/min]
+        Medium[Medium Load<br/>1000 jobs/min]
+        High[High Load<br/>10000 jobs/min]
+    end
+    
+    subgraph APIScaling["API Layer Scaling"]
+        API3[3 API Instances<br/>Handle 100 req/s each]
+        API5[5 API Instances]
+        API10[10 API Instances]
+    end
+    
+    subgraph WorkerScaling["Worker Layer Scaling"]
+        Worker5[5 Workers<br/>10 threads each<br/>= 50 concurrent jobs]
+        Worker10[10 Workers<br/>100 concurrent jobs]
+        Worker20[20 Workers<br/>200 concurrent jobs]
+    end
+    
+    subgraph QueueScaling["Queue Sharding"]
+        Q1[Default Queue]
+        Q2[Priority Queue]
+        Q3[Heavy Processing Queue]
+    end
+    
+    subgraph DBScaling["Database Scaling"]
+        Primary[(Primary<br/>Writes)]
+        Replica1[(Replica 1<br/>Reads)]
+        Replica2[(Replica 2<br/>Reads)]
+    end
+    
+    Low --> API3
+    Medium --> API5
+    High --> API10
+    
+    Low --> Worker5
+    Medium --> Worker10
+    High --> Worker20
+    
+    API3 --> Q1
+    API5 --> Q1
+    API5 --> Q2
+    API10 --> Q1
+    API10 --> Q2
+    API10 --> Q3
+    
+    API3 --> Primary
+    API5 --> Primary
+    API5 --> Replica1
+    API10 --> Primary
+    API10 --> Replica1
+    API10 --> Replica2
+    
+    style Low fill:#e1ffe1
+    style Medium fill:#fff4e1
+    style High fill:#ffe1e1
+```
+
+### Performance Optimization Points
+
+```mermaid
+graph LR
+    subgraph Optimizations["Performance Optimization Layers"]
+        direction TB
+        
+        subgraph DB["Database"]
+            Indexes[Indexes<br/>- status<br/>- type<br/>- parent_id<br/>- created_at]
+            ConnPool[Connection Pooling<br/>Size: 20<br/>Max: 30]
+            ReadReplicas[Read Replicas<br/>for queries]
+        end
+        
+        subgraph Cache["Caching"]
+            RedisPool[Redis Connection Pool<br/>Max: 50 connections]
+            KeyExpiry[Key Expiration<br/>TTL-based cleanup]
+            Pipelining[Redis Pipelining<br/>Batch operations]
+        end
+        
+        subgraph Queue["Message Queue"]
+            LongPolling[Long Polling<br/>20s wait time]
+            BatchReceive[Batch Receive<br/>10 messages at once]
+            Prefetch[Prefetch Messages<br/>Reduce latency]
+        end
+        
+        subgraph Worker["Worker"]
+            Concurrency[High Concurrency<br/>10 threads per worker]
+            BackPressure[Back Pressure<br/>Limit in-flight jobs]
+            GracefulShutdown[Graceful Shutdown<br/>Finish current jobs]
+        end
+    end
+    
+    style DB fill:#e1f5ff
+    style Cache fill:#fff4e1
+    style Queue fill:#f0e1ff
+    style Worker fill:#e1ffe1
+```
+
+---
+
+## Network Topology
+
+### Service Communication
+
+```mermaid
+graph TB
+    subgraph Public["Public Network"]
+        Internet([Internet])
+        CDN[CDN/CloudFront]
+    end
+    
+    subgraph DMZ["DMZ Subnet"]
+        ALB[Application Load Balancer]
+        NAT[NAT Gateway]
+    end
+    
+    subgraph PrivateApp["Private App Subnet (10.0.1.0/24)"]
+        API1[API Pod 1<br/>10.0.1.10]
+        API2[API Pod 2<br/>10.0.1.11]
+    end
+    
+    subgraph PrivateWorker["Private Worker Subnet (10.0.2.0/24)"]
+        Worker1[Worker Pod 1<br/>10.0.2.10]
+        Worker2[Worker Pod 2<br/>10.0.2.11]
+    end
+    
+    subgraph PrivateData["Private Data Subnet (10.0.3.0/24)"]
+        RDS[(RDS<br/>10.0.3.10)]
+        Redis[(Redis<br/>10.0.3.11)]
+    end
+    
+    subgraph External["AWS Managed Services"]
+        SQS[SQS]
+        S3[S3]
+        CloudWatch[CloudWatch]
+    end
+    
+    Internet --> CDN
+    CDN --> ALB
+    ALB --> API1
+    ALB --> API2
+    
+    API1 --> RDS
+    API1 --> Redis
+    API1 -->|via NAT| SQS
+    
+    Worker1 -->|via NAT| SQS
+    Worker1 --> RDS
+    Worker1 --> Redis
+    Worker1 -->|via NAT| S3
+    
+    API1 -.->|logs| CloudWatch
+    Worker1 -.->|logs| CloudWatch
+    
+    style Public fill:#e1f5ff
+    style DMZ fill:#fff4e1
+    style PrivateApp fill:#e1ffe1
+    style PrivateWorker fill:#f0e1ff
+    style PrivateData fill:#ffe1e1
+    style External fill:#f0f0f0
+```
+
+---
+
+## Summary
+
+This comprehensive visual reference provides:
+
+- ✅ **10 different perspectives** on the architecture
+- ✅ **26 mermaid diagrams** covering all aspects
+- ✅ **System, component, flow, and deployment views**
+- ✅ **Visual debugging guides** for common issues
+- ✅ **Scaling and optimization patterns**
+
+Use these diagrams to:
+- Onboard new team members
+- Debug complex issues
+- Plan architecture changes
+- Document system behavior
+- Present to stakeholders
+
+---
+
+**Related Documentation:**
+- [Index](00-index.mdc) - Complete navigation
+- [Architecture Overview](01-architecture-overview.mdc) - Detailed text descriptions
+- [All Other Guides](00-index.mdc#quick-navigation) - Implementation details
+

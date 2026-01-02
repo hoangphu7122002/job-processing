@@ -1,0 +1,419 @@
+---
+description: System design, flow diagrams, and architectural principles for the distributed job processing system
+globs: ["**/*.py", "**/*.md"]
+---
+
+# Architecture Overview
+
+> **Related Files:**
+> - Implementation: [Repository](02-repository-layer.mdc) | [Manager](03-job-manager.mdc) | [Queue](04-message-queue.mdc) | [Processor](05-job-processor.mdc)
+> - Operations: [Redis Locking](07-redis-locking.mdc) | [Testing](08-testing.mdc) | [Deployment](09-config-deployment.mdc)
+
+## System Purpose
+
+A distributed job processing system that:
+- **Decouples** job creation from execution via message queues
+- **Ensures** exactly-once processing with Redis deduplication
+- **Provides** thread-safe operations with distributed locking
+- **Supports** hierarchical jobs (parent-child relationships)
+- **Scales** horizontally by adding worker instances
+
+## High-Level Architecture
+
+```mermaid
+graph TB
+    Client[Client Request] -->|1| API[API Controller]
+    API -->|2 Create| Manager[Job Manager]
+    Manager -->|3 Persist| DB[(PostgreSQL)]
+    Manager -->|4 Check Lock| Redis[(Redis Cache)]
+    API -->|5 Queue| Producer[Job Producer]
+    Producer -->|6 Publish| Queue[Message Queue]
+    
+    Worker[Worker Process] -->|7 Poll| Queue
+    Worker -->|8 Dispatch| Consumer[Job Consumer]
+    Consumer -->|9 Route| Processor[Job Processor]
+    Processor -->|10 Dedupe| Redis
+    Processor -->|11 Update| Manager
+    Manager -->|12 Lock & Save| DB
+    
+    style API fill:#e1f5ff
+    style Manager fill:#fff4e1
+    style Queue fill:#f0e1ff
+    style Processor fill:#e1ffe1
+```
+
+## Core Components
+
+### 1. API Controller (Layer 1)
+- **Purpose**: HTTP interface for job management
+- **Responsibilities**: Request validation, response formatting
+- **Details**: [API Controller Guide](06-api-controller.mdc)
+
+### 2. Job Manager (Layer 2)
+- **Purpose**: Business logic and orchestration
+- **Responsibilities**: Job lifecycle, status coordination, locking
+- **Details**: [Job Manager Guide](03-job-manager.mdc)
+
+### 3. Job Repository (Layer 3)
+- **Purpose**: Data persistence
+- **Responsibilities**: CRUD operations, queries
+- **Details**: [Repository Layer Guide](02-repository-layer.mdc)
+
+### 4. Message Queue (Integration Layer)
+- **Purpose**: Async communication
+- **Responsibilities**: Job payload transmission
+- **Details**: [Message Queue Guide](04-message-queue.mdc)
+
+### 5. Job Processor (Worker Layer)
+- **Purpose**: Job execution
+- **Responsibilities**: Business logic, status updates
+- **Details**: [Job Processor Guide](05-job-processor.mdc)
+
+### 6. Redis Cache (Cross-cutting)
+- **Purpose**: Distributed coordination
+- **Responsibilities**: Locking, deduplication
+- **Details**: [Redis Locking Guide](07-redis-locking.mdc)
+
+## Data Flow: Complete Job Lifecycle
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API
+    participant Manager
+    participant DB
+    participant Redis
+    participant Queue
+    participant Worker
+    
+    Client->>API: POST /jobs
+    API->>Manager: createNewJob()
+    Manager->>DB: INSERT job
+    DB-->>Manager: job entity
+    Manager-->>API: job with ID
+    API->>Queue: send(JobPayload)
+    API-->>Client: {job_id}
+    
+    Worker->>Queue: poll messages
+    Queue-->>Worker: message
+    Worker->>Redis: check processed?
+    Redis-->>Worker: not processed
+    Worker->>Manager: canRun(job_id)?
+    Manager->>Redis: lock & check status
+    Redis-->>Manager: status=PENDING
+    Manager-->>Worker: can run
+    
+    Worker->>Manager: updateStatus(RUNNING)
+    Worker->>Worker: execute business logic
+    Worker->>Manager: updateStatus(SUCCESS)
+    Manager->>Redis: acquire lock
+    Manager->>DB: UPDATE status
+    Manager->>Redis: release lock
+    
+    Client->>API: GET /jobs/{id}
+    API->>Manager: byId(job_id)
+    Manager->>DB: SELECT job
+    DB-->>API: job entity
+    API-->>Client: {status: SUCCESS}
+```
+
+## Key Design Patterns
+
+### 1. Repository Pattern
+**Purpose**: Abstract database operations  
+**Implementation**: [Repository Layer](02-repository-layer.mdc)
+
+```python
+class JobRepository:
+    def insert(self, entity: JobEntity) -> JobEntity
+    def update(self, job_id: UUID, status: JobStatus)
+    def find_by_id(self, job_id: UUID) -> JobEntity
+```
+
+### 2. Producer-Consumer Pattern
+**Purpose**: Decouple job creation from execution  
+**Implementation**: [Message Queue](04-message-queue.mdc)
+
+```python
+# Producer: API sends job
+await producer.send(JobPayload(job_id=...))
+
+# Consumer: Worker processes job
+async def poll():
+    messages = await queue.receive()
+    for msg in messages:
+        await processor.process(msg)
+```
+
+### 3. Template Method Pattern
+**Purpose**: Define processing skeleton  
+**Implementation**: [Job Processor](05-job-processor.mdc)
+
+```python
+class BaseJobProcessor(ABC):
+    async def process_message(self, message):
+        # 1. Check deduplication
+        # 2. Deserialize payload
+        # 3. Call abstract process_payload()
+        # 4. Update status
+    
+    @abstractmethod
+    async def process_payload(self, payload): ...
+```
+
+### 4. Distributed Locking Pattern
+**Purpose**: Thread-safe concurrent operations  
+**Implementation**: [Redis Locking](07-redis-locking.mdc)
+
+```python
+with redis.lock(f"job-update-{job_id}"):
+    # Critical section: status update
+    db.update(job_id, status=new_status)
+```
+
+## Job Status State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: Job Created
+    PENDING --> RUNNING: Worker Starts
+    RUNNING --> SUCCESS: Execution Succeeds
+    RUNNING --> FAILED: Execution Fails
+    PENDING --> CANCELLED: User Cancels
+    RUNNING --> CANCELLED: User Cancels
+    SUCCESS --> [*]
+    FAILED --> [*]
+    CANCELLED --> [*]
+    
+    note right of RUNNING
+        Worker updates status
+        before/after execution
+    end note
+    
+    note right of CANCELLED
+        Cascades to all
+        child jobs
+    end note
+```
+
+**Status Definitions**:
+- `PENDING`: Job created, waiting for worker
+- `RUNNING`: Worker currently processing
+- `SUCCESS`: Completed successfully
+- `FAILED`: Execution error occurred
+- `CANCELLED`: Manually stopped by user
+
+🔗 **See also**: [Job Manager - Status Transitions](03-job-manager.mdc#status-transitions)
+
+## Concurrency Control Strategy
+
+### Problem: Race Conditions
+
+Multiple workers might:
+- Process same message (duplicate execution)
+- Update same job status simultaneously
+- Cancel job while it's being processed
+
+### Solution: Multi-Layer Locking
+
+```
+Layer 1: Message Deduplication (Redis)
+├─ Key: "processor:{namespace}:message:{msg_id}"
+├─ TTL: Max job duration (60s default)
+└─ Check: Before processing any message
+
+Layer 2: Status Update Lock (Redis)
+├─ Key: "job-update-status-lock-{job_id}"
+├─ Purpose: Serialize status updates
+└─ Uses: Update counter to prevent excessive updates
+
+Layer 3: Cancellation Lock (Redis)
+├─ Key: "job-cancel-lock-{job_id}"
+├─ Purpose: Prevent duplicate cancellations
+└─ Sets: "job-cancel-status-{job_id}" flag
+```
+
+🔗 **See also**: [Redis Locking - Strategies](07-redis-locking.mdc#locking-strategies)
+
+## Hierarchical Jobs
+
+### Parent-Child Relationships
+
+```
+Parent Job (Report Generation)
+├── Child Job 1 (Fetch Data)
+├── Child Job 2 (Process Data)
+└── Child Job 3 (Generate PDF)
+```
+
+**Rules**:
+1. Parent status depends on children
+2. Cancellation cascades from parent to children
+3. Status propagates from child to parent
+
+**Status Aggregation Logic**:
+```python
+if any_child_running:
+    parent_status = RUNNING
+elif any_child_failed:
+    parent_status = FAILED
+elif all_children_success_or_cancelled:
+    parent_status = SUCCESS
+else:
+    parent_status = PENDING
+```
+
+🔗 **See also**: [Job Manager - Hierarchical Jobs](03-job-manager.mdc#hierarchical-jobs)
+
+## Scaling Strategies
+
+### Horizontal Scaling
+```
+┌──────────┐
+│ Worker 1 │───┐
+└──────────┘   │
+               ├──> Message Queue
+┌──────────┐   │
+│ Worker 2 │───┤
+└──────────┘   │
+               │
+┌──────────┐   │
+│ Worker 3 │───┘
+└──────────┘
+```
+
+**Scale by**:
+- Adding more worker instances
+- Increasing parallelism per worker
+- Sharding queues by job type
+
+### Database Optimization
+- Index on: (status, type, parent_id, created_at)
+- Connection pooling
+- Read replicas for status queries
+
+### Redis Optimization
+- Connection pooling
+- Redis Cluster for HA
+- Separate cache vs. lock instances
+
+🔗 **See also**: [Config & Deployment - Scaling](09-config-deployment.mdc#scaling)
+
+## Technology Choices
+
+### Required
+- **Database**: PostgreSQL (or any SQL with UUID support)
+- **Cache**: Redis (for distributed locking)
+- **Queue**: SQS, RabbitMQ, or Redis Queue
+
+### Python Stack
+- **ORM**: SQLAlchemy or Django ORM
+- **Async**: asyncio + aioredis + aioboto3
+- **API**: FastAPI or Flask
+- **Worker**: Custom or Celery
+
+### Alternative Stacks
+- **Go**: pgx + go-redis + AWS SDK
+- **Node.js**: TypeORM + ioredis + aws-sdk
+- **Java/Kotlin**: Exposed + Redisson + AWS SDK (this codebase)
+
+## Design Principles
+
+### 1. Separation of Concerns
+Each layer has single responsibility:
+- Repository: Data access only
+- Manager: Business logic only
+- Processor: Execution only
+
+### 2. Fail-Safe Defaults
+- Jobs start as PENDING
+- Locks have TTL (no deadlocks)
+- Messages retry on failure
+
+### 3. Idempotency
+- Redis deduplication ensures exactly-once
+- Status updates can be replayed safely
+- Cancellation can be called multiple times
+
+### 4. Observability
+- All operations log job_id
+- Status transitions are auditable
+- Errors are captured in job.error field
+
+## Anti-Patterns to Avoid
+
+❌ **Synchronous job execution in API**
+```python
+# BAD
+@router.post("/jobs")
+def create_job():
+    job = create_job_in_db()
+    execute_job_synchronously(job)  # Blocks!
+    return job
+```
+
+✅ **Async via queue**
+```python
+# GOOD
+@router.post("/jobs")
+async def create_job():
+    job = create_job_in_db()
+    await queue.send(JobPayload(job.id))
+    return job  # Returns immediately
+```
+
+❌ **Direct DB access from processor**
+```python
+# BAD
+class Processor:
+    def process(self):
+        db.update(job_id, status=RUNNING)  # Bypass manager!
+```
+
+✅ **Via job manager**
+```python
+# GOOD
+class Processor:
+    def process(self):
+        self.job_manager.updateJobStatus(job_id, RUNNING)
+```
+
+❌ **Status update without locking**
+```python
+# BAD - Race condition!
+job = db.find(job_id)
+job.status = SUCCESS
+db.save(job)
+```
+
+✅ **With distributed lock**
+```python
+# GOOD
+with redis.lock(f"job-update-{job_id}"):
+    job = db.find(job_id)
+    job.status = SUCCESS
+    db.save(job)
+```
+
+## Quick Reference
+
+| Need | Go To |
+|------|-------|
+| Create database schema | [Repository Layer](02-repository-layer.mdc) |
+| Implement job lifecycle | [Job Manager](03-job-manager.mdc) |
+| Set up message queue | [Message Queue](04-message-queue.mdc) |
+| Create worker | [Job Processor](05-job-processor.mdc) |
+| Add API endpoint | [API Controller](06-api-controller.mdc) |
+| Handle concurrency | [Redis Locking](07-redis-locking.mdc) |
+| Write tests | [Testing](08-testing.mdc) |
+| Deploy system | [Config & Deployment](09-config-deployment.mdc) |
+
+## Next Steps
+
+1. **Understand the flow**: Read this overview completely
+2. **Set up database**: Go to [Repository Layer](02-repository-layer.mdc)
+3. **Implement manager**: Go to [Job Manager](03-job-manager.mdc)
+4. **Add messaging**: Go to [Message Queue](04-message-queue.mdc)
+5. **Create workers**: Go to [Job Processor](05-job-processor.mdc)
+6. **Build API**: Go to [API Controller](06-api-controller.mdc)
+

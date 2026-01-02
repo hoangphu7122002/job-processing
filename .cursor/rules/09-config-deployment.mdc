@@ -1,0 +1,549 @@
+---
+description: Configuration management, Docker setup, Kubernetes deployment, and production environment setup
+globs: ["**/config/**", "**/*settings*.py", "**/docker-compose*.yml", "**/Dockerfile*", "**/*.yaml", "**/*.yml"]
+---
+
+# Configuration & Deployment
+
+> **Related Files:**
+> - All components for deployment
+> - Related: [Architecture Overview](01-architecture-overview.mdc) | [Testing](08-testing.mdc)
+
+## Configuration Management
+
+### Environment Variables
+
+```python
+# config/settings.py
+import os
+from dataclasses import dataclass
+
+@dataclass
+class DatabaseConfig:
+    url: str = os.getenv("DATABASE_URL", "postgresql://localhost/jobs")
+    pool_size: int = int(os.getenv("DB_POOL_SIZE", "20"))
+    max_overflow: int = int(os.getenv("DB_MAX_OVERFLOW", "10"))
+
+@dataclass
+class RedisConfig:
+    host: str = os.getenv("REDIS_HOST", "localhost")
+    port: int = int(os.getenv("REDIS_PORT", "6379"))
+    password: str = os.getenv("REDIS_PASSWORD", "")
+    db: int = int(os.getenv("REDIS_DB", "0"))
+
+@dataclass
+class QueueConfig:
+    aws_region: str = os.getenv("AWS_REGION", "us-east-1")
+    default_queue_url: str = os.getenv("SQS_DEFAULT_QUEUE_URL", "")
+    priority_queue_url: str = os.getenv("SQS_PRIORITY_QUEUE_URL", "")
+    consumer_parallelism: int = int(os.getenv("CONSUMER_PARALLELISM", "10"))
+
+@dataclass
+class Settings:
+    database: DatabaseConfig = DatabaseConfig()
+    redis: RedisConfig = RedisConfig()
+    queue: QueueConfig = QueueConfig()
+    environment: str = os.getenv("ENVIRONMENT", "development")
+    log_level: str = os.getenv("LOG_LEVEL", "INFO")
+
+settings = Settings()
+```
+
+### .env File
+
+```bash
+# .env
+ENVIRONMENT=production
+LOG_LEVEL=INFO
+
+# Database
+DATABASE_URL=postgresql://user:pass@postgres:5432/jobs
+DB_POOL_SIZE=20
+DB_MAX_OVERFLOW=10
+
+# Redis
+REDIS_HOST=redis
+REDIS_PORT=6379
+REDIS_PASSWORD=secret
+
+# AWS SQS
+AWS_REGION=us-east-1
+SQS_DEFAULT_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/123/default
+SQS_PRIORITY_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/123/priority
+CONSUMER_PARALLELISM=10
+
+# Monitoring
+PROMETHEUS_PORT=9090
+```
+
+## Docker Setup
+
+### Dockerfile (API)
+
+```dockerfile
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Install dependencies
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy application
+COPY . .
+
+# Expose port
+EXPOSE 8000
+
+# Run application
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+### Dockerfile (Worker)
+
+```dockerfile
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+# Run worker
+CMD ["python", "worker.py"]
+```
+
+### docker-compose.yml
+
+```yaml
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:14
+    environment:
+      POSTGRES_DB: jobs
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: pass
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  localstack:
+    image: localstack/localstack:latest
+    environment:
+      SERVICES: sqs
+      DEBUG: 1
+    ports:
+      - "4566:4566"
+    volumes:
+      - "./localstack-init:/etc/localstack/init/ready.d"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment:
+      DATABASE_URL: postgresql://user:pass@postgres:5432/jobs
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://localstack:4566
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      localstack:
+        condition: service_started
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    environment:
+      DATABASE_URL: postgresql://user:pass@postgres:5432/jobs
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://localstack:4566
+      CONSUMER_PARALLELISM: 10
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      localstack:
+        condition: service_started
+    restart: unless-stopped
+    deploy:
+      replicas: 3  # Scale workers
+
+volumes:
+  postgres_data:
+  redis_data:
+```
+
+## Kubernetes Deployment
+
+### API Deployment
+
+```yaml
+# k8s/api-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: job-api
+  template:
+    metadata:
+      labels:
+        app: job-api
+    spec:
+      containers:
+      - name: api
+        image: your-registry/job-api:latest
+        ports:
+        - containerPort: 8000
+        env:
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: job-secrets
+              key: database-url
+        - name: REDIS_HOST
+          value: redis-service
+        - name: AWS_REGION
+          value: us-east-1
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: job-api-service
+spec:
+  selector:
+    app: job-api
+  ports:
+  - protocol: TCP
+    port: 80
+    targetPort: 8000
+  type: LoadBalancer
+```
+
+### Worker Deployment
+
+```yaml
+# k8s/worker-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-worker
+spec:
+  replicas: 5
+  selector:
+    matchLabels:
+      app: job-worker
+  template:
+    metadata:
+      labels:
+        app: job-worker
+    spec:
+      containers:
+      - name: worker
+        image: your-registry/job-worker:latest
+        env:
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: job-secrets
+              key: database-url
+        - name: REDIS_HOST
+          value: redis-service
+        - name: CONSUMER_PARALLELISM
+          value: "10"
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: job-worker-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: job-worker
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+```
+
+## Database Migrations
+
+### Alembic Setup
+
+```bash
+# Install alembic
+pip install alembic
+
+# Initialize
+alembic init alembic
+
+# Create migration
+alembic revision --autogenerate -m "create jobs table"
+
+# Apply migrations
+alembic upgrade head
+```
+
+### Migration Script
+
+```python
+# alembic/versions/001_create_jobs_table.py
+from alembic import op
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import UUID
+
+def upgrade():
+    op.create_table(
+        'jobs',
+        sa.Column('id', UUID(as_uuid=True), primary_key=True),
+        sa.Column('parent_id', UUID(as_uuid=True), nullable=True),
+        sa.Column('status', sa.String(255), nullable=False),
+        sa.Column('type', sa.String(255), nullable=False),
+        sa.Column('sqs_message_id', sa.String(255), nullable=True),
+        sa.Column('error', sa.Text, nullable=True),
+        sa.Column('input', sa.Text, nullable=True),
+        sa.Column('output', sa.Text, nullable=True),
+        sa.Column('created_at', sa.DateTime, nullable=False),
+        sa.Column('updated_at', sa.DateTime, nullable=True),
+        sa.Column('deleted_at', sa.DateTime, nullable=True),
+    )
+    
+    # Create indexes
+    op.create_index('idx_jobs_status', 'jobs', ['status'])
+    op.create_index('idx_jobs_type', 'jobs', ['type'])
+    op.create_index('idx_jobs_parent_id', 'jobs', ['parent_id'])
+
+def downgrade():
+    op.drop_table('jobs')
+```
+
+## Monitoring
+
+### Prometheus Metrics
+
+```python
+# monitoring/metrics.py
+from prometheus_client import Counter, Histogram, Gauge
+
+jobs_created = Counter(
+    'jobs_created_total',
+    'Total jobs created',
+    ['job_type']
+)
+
+jobs_processed = Counter(
+    'jobs_processed_total',
+    'Total jobs processed',
+    ['job_type', 'status']
+)
+
+job_duration = Histogram(
+    'job_duration_seconds',
+    'Job processing duration',
+    ['job_type']
+)
+
+queue_size = Gauge(
+    'queue_size',
+    'Number of messages in queue',
+    ['queue_name']
+)
+```
+
+### Health Checks
+
+```python
+# api/health.py
+from fastapi import APIRouter
+
+router = APIRouter()
+
+@router.get("/health")
+async def health_check(
+    db: Session = Depends(get_db_session),
+    redis: redis.Redis = Depends(get_redis_client),
+):
+    """Basic health check"""
+    try:
+        # Check DB
+        db.execute("SELECT 1")
+        
+        # Check Redis
+        redis.ping()
+        
+        return {"status": "healthy"}
+    except Exception as e:
+        return {"status": "unhealthy", "error": str(e)}, 503
+
+@router.get("/ready")
+async def readiness_check():
+    """Readiness check for K8s"""
+    return {"status": "ready"}
+```
+
+## Logging
+
+```python
+# logging_config.py
+import logging
+import sys
+
+def setup_logging(level: str = "INFO"):
+    logging.basicConfig(
+        level=getattr(logging, level),
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        handlers=[
+            logging.StreamHandler(sys.stdout)
+        ]
+    )
+```
+
+## CI/CD Pipeline
+
+### GitHub Actions
+
+```yaml
+# .github/workflows/deploy.yml
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v2
+      - uses: actions/setup-python@v2
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - run: pytest --cov
+  
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v2
+      - uses: docker/build-push-action@v2
+        with:
+          push: true
+          tags: your-registry/job-api:latest
+  
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: kubectl apply -f k8s/
+```
+
+## Scaling Strategies
+
+### Horizontal Scaling
+
+**API Servers**: Add more replicas behind load balancer
+
+**Workers**: Increase replicas based on queue depth
+
+### Database Scaling
+
+- Read replicas for queries
+- Connection pooling
+- Proper indexes
+
+### Redis Scaling
+
+- Redis Cluster for HA
+- Separate cache vs lock instances
+
+## Best Practices
+
+### ✅ DO
+- Use environment variables
+- Implement health checks
+- Monitor metrics
+- Set resource limits
+- Use connection pools
+- Implement graceful shutdown
+- Log structured data
+
+### ❌ DON'T
+- Hardcode credentials
+- Ignore health checks
+- Skip monitoring
+- Run without resource limits
+- Ignore graceful shutdown
+
+## Conclusion
+
+You now have a complete, modular cursor rules system! Navigate using the index file for quick reference to any component.

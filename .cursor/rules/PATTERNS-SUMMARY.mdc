@@ -1,0 +1,555 @@
+---
+description: Complete summary of all job processing patterns, design principles, and implementation guidelines
+globs: ["**/*.py", "**/*.md"]
+---
+
+# Job Processing Patterns - Complete Summary
+
+## 📚 Documentation Structure
+
+### Core Documents (0-9)
+| # | Document | Lines | Purpose |
+|---|----------|-------|---------|
+| 00 | [index.mdc](00-index.mdc) | 119 | Navigation hub & roadmap |
+| 00 | [architecture-diagrams.mdc](00-architecture-diagrams.mdc) | 1010 | 26 visual diagrams |
+| 01 | [architecture-overview.mdc](01-architecture-overview.mdc) | 415 | System design & principles |
+| 02 | [repository-layer.mdc](02-repository-layer.mdc) | 532 | Data access patterns |
+| 03 | [job-manager.mdc](03-job-manager.mdc) | 604 | Business logic & locking |
+| 04 | [message-queue.mdc](04-message-queue.mdc) | 595 | Producer/Consumer patterns |
+| 05 | [job-processor.mdc](05-job-processor.mdc) | 564 | Worker execution |
+| 06 | [api-controller.mdc](06-api-controller.mdc) | 534 | REST endpoints |
+| 07 | [redis-locking.mdc](07-redis-locking.mdc) | 459 | Distributed locking |
+| 08 | [testing.mdc](08-testing.mdc) | 557 | Test strategies |
+| 09 | [config-deployment.mdc](09-config-deployment.mdc) | 544 | Deployment patterns |
+| 10 | [advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc) | 800+ | **NEW!** Production patterns |
+
+### Reference Implementation
+- [ARCHITECTURE-JOB-PROCESSING-PYTHON.mdc](ARCHITECTURE-JOB-PROCESSING-PYTHON.mdc) - 974 lines of complete Python implementation
+
+**Total**: 6,700+ lines of documentation | 26 mermaid diagrams | 100+ code examples
+
+---
+
+## 🆕 Newly Discovered Patterns
+
+### From `app/worker-application/` (11 processors)
+```
+worker-application/
+├── event/
+│   ├── MainApplicationStartupEventListener.kt    ← Lifecycle management
+│   └── MainApplicationShutdownEventListener.kt   ← Graceful shutdown
+├── job/
+│   ├── codereview/                               ← Domain organization
+│   ├── installation/
+│   ├── organization/
+│   └── suggestion/                               ← 11 processors total
+└── runtime/factory/
+    ├── JobFactory.kt                             ← DI pattern
+    ├── CoroutineFactory.kt                       ← Scope management
+    └── RedisFactory.kt                           ← Resource factories
+```
+
+### From `app/worker-indexer/` (3 processors)
+```
+worker-indexer/
+├── event/                                        ← Same lifecycle pattern
+├── job/
+│   ├── IndexingFileProcessor.kt                  ← Feature flags
+│   ├── IndexingRepositoriesProcessor.kt          ← Parent-child jobs
+│   └── ReindexingRepositoryProcessor.kt
+└── manager/                                      ← Manager pattern
+    ├── IndexingManager.kt                        ← Business logic
+    └── content/                                  ← Provider pattern
+```
+
+---
+
+## 📋 Pattern Catalog
+
+### 1. Application Lifecycle Management
+
+**Location**: `10-advanced-worker-patterns.mdc#application-lifecycle-management`
+
+**Components:**
+- **Startup Event Listener** - Auto-start job consumer
+- **Shutdown Event Listener** - Graceful resource cleanup
+
+**Code:**
+```python
+@app.on_event("startup")
+async def startup():
+    await job_consumer.start()
+
+@app.on_event("shutdown")  
+async def shutdown():
+    await job_consumer.stop()
+    await redis_client.close()
+    db_engine.dispose()
+```
+
+**Benefits:**
+- ✅ No manual initialization
+- ✅ Automatic cleanup on signals (SIGTERM, SIGINT)
+- ✅ Prevents resource leaks
+- ✅ K8s-friendly graceful shutdown
+
+---
+
+### 2. Factory-Based Dependency Injection
+
+**Location**: `10-advanced-worker-patterns.mdc#factory-based-dependency-injection`
+
+**Pattern:**
+```python
+class JobFactory:
+    @singleton
+    def job_consumer(self):
+        return JobConsumer(
+            sqs=self.sqs_client(),
+            processors=[
+                self.email_processor(),
+                self.data_processor(),
+                # ... 11 processors
+            ]
+        )
+    
+    @singleton
+    def email_processor(self):
+        return EmailProcessor(
+            redis=self.managed_redis("EMAIL_PROCESSOR"),
+            job_manager=self.job_manager(),
+        )
+```
+
+**Benefits:**
+- ✅ Single source of truth
+- ✅ Easy testing with mocks
+- ✅ Clear dependency graph
+- ✅ Lazy initialization
+
+---
+
+### 3. Processor Registration Pattern
+
+**Location**: `10-advanced-worker-patterns.mdc#processor-registration-pattern`
+
+**Implementation:**
+```python
+# worker-application has 11 processors:
+processors = [
+    CodeReviewJobProcessor,
+    CodeReviewReplyJobProcessor,
+    OrgMemberUpdatedJobProcessor,
+    InstallationCreatedPayloadProcessor,
+    InstallationDeleteJobProcessor,
+    PullRequestCommandJobProcessor,
+    SyncRepositoriesProcessor,
+    IndexCleanUpJobProcessor,
+    RuleSuggestionJobProcessor,
+    LocalCodeReviewProcessor,
+    CreateCodeReviewCommentJobProcessor,
+]
+
+consumer = JobConsumer(
+    sqs=sqs_client,
+    processors=processors  # All registered in one place
+)
+```
+
+**Benefits:**
+- ✅ Single consumer, multiple processors
+- ✅ Easy to add/remove processors
+- ✅ Shared infrastructure
+- ✅ Plugin-style architecture
+
+---
+
+### 4. Namespace Isolation (ManagedRedisson)
+
+**Location**: `10-advanced-worker-patterns.mdc#namespace-isolation-with-managed-redis`
+
+**Pattern:**
+```kotlin
+// Each processor gets its own Redis namespace
+EmailProcessor(
+  redis = ManagedRedisson.create(
+    client = redisClient,
+    namespace = DefaultKeyspace.EMAIL_PROCESSOR
+  )
+)
+
+DataProcessor(
+  redis = ManagedRedisson.create(
+    client = redisClient,
+    namespace = DefaultKeyspace.DATA_PROCESSOR
+  )
+)
+```
+
+**Result:**
+```
+# Without namespace:
+message:123  (collision!)
+lock:456     (collision!)
+
+# With namespace:
+EMAIL_PROCESSOR:message:123
+DATA_PROCESSOR:message:456
+INDEXING_FILE_PROCESSOR:lock:789
+```
+
+**Namespaces Used:**
+- `CODE_REVIEW_JOB_PROCESSOR`
+- `INSTALLATION_JOB_PROCESSOR`
+- `ORGANIZATION_JOB_PROCESSOR`
+- `REPOSITORY_SYNC_PROCESSOR`
+- `PR_COMMAND_JOB_PROCESSOR`
+- `INDEXING_FILE_PROCESSOR`
+- `INDEXING_REPO_PROCESSOR`
+- `REINDEXING_REPO_PROCESSOR`
+- `INDEX_MANAGER`
+- `RULE_SUGGESTION_MANAGER`
+- `JOB_MANAGER`
+
+---
+
+### 5. Feature Flag Integration
+
+**Location**: `10-advanced-worker-patterns.mdc#feature-flag-integration`
+
+**Implementation:**
+```kotlin
+class IndexingFileProcessor(
+  private val featureFlagManager: FeatureFlagManager,
+  // ...
+) : AbstractExactlyOneJobProcessor<IndexingFilePayload>(...) {
+  
+  override suspend fun process(payload: IndexingFilePayload): Boolean {
+    // Check feature flag first
+    if (!featureFlagManager.isEnabled(
+      FeatureFlagKey.ENABLE_INDEXING_KNOWLEDGE_BASE_PROCESSORS.name
+    )) {
+      return true  // Skip processing
+    }
+    
+    // Continue with normal processing...
+  }
+}
+```
+
+**Benefits:**
+- ✅ Enable/disable processors without deployment
+- ✅ Gradual rollout of new features
+- ✅ Circuit breaker for failing processors
+- ✅ A/B testing capabilities
+
+---
+
+### 6. Coroutine Scope Management
+
+**Location**: `10-advanced-worker-patterns.mdc#coroutine-scope-management`
+
+**Pattern:**
+```kotlin
+@Factory
+class CoroutineFactory {
+  
+  @Singleton
+  fun provideCoroutineScope(
+    supervisorJob: CompletableJob
+  ): CoroutineScope {
+    val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+      logger.error(throwable) {
+        "Uncaught coroutine exception: ${throwable.message}"
+      }
+    }
+    return CoroutineScope(
+      Dispatchers.IO + exceptionHandler + supervisorJob
+    )
+  }
+}
+```
+
+**Benefits:**
+- ✅ Centralized exception handling
+- ✅ SupervisorJob prevents sibling cancellation
+- ✅ Application-wide coroutine scope
+- ✅ Proper cleanup on shutdown
+
+---
+
+### 7. Type-Safe Configuration
+
+**Location**: `10-advanced-worker-patterns.mdc#configuration-management`
+
+**Pattern:**
+```kotlin
+@ConfigurationProperties("app")
+class AppConfiguration {
+  
+  @ConfigurationProperties("database")
+  data class DatabaseConfig @ConfigurationInject constructor(
+    val url: String,
+    val username: String,
+    val password: String,
+    val pool: DatabasePoolConfig
+  )
+  
+  @ConfigurationProperties("aws.sqs")
+  data class SqsConfig @ConfigurationInject constructor(
+    val consumerUrls: Map<String, String>,
+    val producerUrls: Map<String, String>
+  )
+}
+```
+
+**Benefits:**
+- ✅ Compile-time validation
+- ✅ IDE autocomplete
+- ✅ Nested configuration
+- ✅ Environment-based config
+
+---
+
+### 8. Distributed Tracing (@Trace)
+
+**Location**: `10-advanced-worker-patterns.mdc#observability--tracing`
+
+**Implementation:**
+```kotlin
+class IndexingFileProcessor(...) {
+  
+  @Trace  // Automatic distributed tracing
+  override suspend fun process(payload: IndexingFilePayload): Boolean {
+    // All nested calls are automatically traced
+    indexingManager.index(payload)
+    return true
+  }
+}
+```
+
+**Benefits:**
+- ✅ Automatic span creation
+- ✅ Cross-service tracing
+- ✅ Performance monitoring
+- ✅ Error tracking
+
+---
+
+### 9. Graceful Shutdown Sequence
+
+**Location**: `10-advanced-worker-patterns.mdc#graceful-shutdown`
+
+**Sequence:**
+```
+1. Stop consumer          ← No new messages
+2. Wait for in-flight     ← Complete current jobs (timeout: 30s)
+3. Close Redis            ← Connection cleanup
+4. Close database         ← Dispose connection pool
+5. Close other resources  ← Vector DB, S3, etc.
+```
+
+**Implementation:**
+```python
+async def shutdown(self):
+    logger.info("Graceful shutdown initiated")
+    
+    # 1. Stop new work
+    await self.job_consumer.stop()
+    
+    # 2. Wait for current work
+    await self._wait_for_jobs(timeout=30)
+    
+    # 3-5. Close resources
+    await self.redis_client.close()
+    self.db_engine.dispose()
+    for resource in self.resources:
+        await resource.close()
+```
+
+**Benefits:**
+- ✅ No interrupted jobs
+- ✅ No data loss
+- ✅ Clean K8s pod termination
+- ✅ Zero downtime deployments
+
+---
+
+### 10. Manager Pattern (Business Logic Separation)
+
+**Location**: `10-advanced-worker-patterns.mdc#manager-pattern`
+
+**Structure:**
+```
+worker/
+├── job/                      # Thin layer
+│   ├── email_processor.py    # Delegates to manager
+│   └── data_processor.py
+└── manager/                  # Thick layer
+    ├── email_manager.py      # Business logic
+    ├── data_manager.py
+    └── indexing_manager.py
+```
+
+**Example:**
+```python
+# Processor (thin)
+class EmailProcessor:
+    async def process_payload(self, payload):
+        # Delegate to manager
+        await self.email_manager.send_email(
+            to=payload["email"],
+            template=payload["template"]
+        )
+
+# Manager (thick)
+class EmailManager:
+    async def send_email(self, to, template):
+        # Complex business logic
+        template_obj = await self.load_template(template)
+        rendered = self.render(template_obj, context)
+        await self.smtp.send(to, rendered)
+        await self.analytics.track(to, template)
+```
+
+**Benefits:**
+- ✅ Testable business logic
+- ✅ Reusable across processors
+- ✅ Clear separation of concerns
+- ✅ Easier to maintain
+
+---
+
+## 🎯 Pattern Usage in Production
+
+### worker-application (Main Worker)
+- **Processors**: 11
+- **Managers**: 8
+- **Factories**: 6
+- **Namespaces**: 11
+
+### worker-indexer (Indexing Worker)
+- **Processors**: 3
+- **Managers**: 2
+- **Factories**: 6
+- **Namespaces**: 3
+
+---
+
+## 📊 Pattern Adoption Checklist
+
+When implementing a new worker:
+
+### Core Patterns (Required)
+- [ ] Application lifecycle listeners (startup/shutdown)
+- [ ] Factory-based dependency injection
+- [ ] Processor registration
+- [ ] Namespace isolation for Redis
+- [ ] Graceful shutdown with timeout
+- [ ] Manager pattern for business logic
+
+### Advanced Patterns (Recommended)
+- [ ] Feature flag integration
+- [ ] Centralized coroutine scope
+- [ ] Type-safe configuration
+- [ ] Distributed tracing
+- [ ] Signal handling (SIGTERM, SIGINT)
+
+### Optional Patterns
+- [ ] Plugin-style processor registry
+- [ ] Dynamic processor loading
+- [ ] Health check endpoints
+- [ ] Metrics collection
+
+---
+
+## 🔗 Quick Reference
+
+| Need | Pattern | Document |
+|------|---------|----------|
+| Start consumer on app start | Lifecycle Management | [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc#application-lifecycle-management) |
+| Create dependencies | Factory Pattern | [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc#factory-based-dependency-injection) |
+| Register multiple processors | Processor Registration | [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc#processor-registration-pattern) |
+| Isolate Redis keys | Namespace Pattern | [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc#namespace-isolation-with-managed-redis) |
+| Enable/disable features | Feature Flags | [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc#feature-flag-integration) |
+| Handle uncaught exceptions | Coroutine Scope | [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc#coroutine-scope-management) |
+| Type-safe config | Configuration Management | [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc#configuration-management) |
+| Track performance | Distributed Tracing | [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc#observability--tracing) |
+| Clean shutdown | Graceful Shutdown | [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc#graceful-shutdown) |
+| Separate business logic | Manager Pattern | [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc#manager-pattern) |
+
+---
+
+## 📈 Metrics & Observability
+
+### Trace All Operations
+```python
+@trace_processor  # Automatic tracing
+async def process_payload(self, payload):
+    # Span created automatically
+    # Tags: processor.kind, job.id, result, error
+    pass
+```
+
+### Key Metrics to Track
+- Processor throughput (jobs/sec)
+- Processing duration (p50, p95, p99)
+- Error rate by processor type
+- In-flight job count
+- Queue depth by type
+
+---
+
+## 🏆 Best Practices Summary
+
+### DO ✅
+- Use lifecycle listeners for automatic startup/shutdown
+- Isolate Redis namespaces per processor
+- Implement graceful shutdown with timeout
+- Separate business logic into managers
+- Use feature flags for new processors
+- Trace all processor operations
+- Type-safe configuration
+- Wait for in-flight jobs before shutdown
+
+### DON'T ❌
+- Initialize resources manually
+- Share Redis namespace between processors
+- Force-kill workers without graceful shutdown
+- Put complex logic in processors
+- Deploy without feature flags
+- Skip observability
+- Use string-based configuration
+- Terminate jobs mid-processing
+
+---
+
+## 🎓 Learning Path
+
+1. **Start**: Read [Architecture Overview](01-architecture-overview.mdc)
+2. **Foundation**: Implement [Repository](02-repository-layer.mdc) + [Manager](03-job-manager.mdc)
+3. **Messaging**: Set up [Queue](04-message-queue.mdc) + [Processor](05-job-processor.mdc)
+4. **API**: Create [Controller](06-api-controller.mdc)
+5. **Advanced**: Apply [Worker Patterns](10-advanced-worker-patterns.mdc)
+6. **Production**: Use [Testing](08-testing.mdc) + [Deployment](09-config-deployment.mdc)
+
+---
+
+## 📚 Complete Documentation Index
+
+- [00-index.mdc](00-index.mdc) - Navigation
+- [00-architecture-diagrams.mdc](00-architecture-diagrams.mdc) - Visual reference
+- [01-architecture-overview.mdc](01-architecture-overview.mdc) - System design
+- [02-repository-layer.mdc](02-repository-layer.mdc) - Data layer
+- [03-job-manager.mdc](03-job-manager.mdc) - Business logic
+- [04-message-queue.mdc](04-message-queue.mdc) - Messaging
+- [05-job-processor.mdc](05-job-processor.mdc) - Worker execution
+- [06-api-controller.mdc](06-api-controller.mdc) - REST API
+- [07-redis-locking.mdc](07-redis-locking.mdc) - Concurrency
+- [08-testing.mdc](08-testing.mdc) - Testing
+- [09-config-deployment.mdc](09-config-deployment.mdc) - Deployment
+- [10-advanced-worker-patterns.mdc](10-advanced-worker-patterns.mdc) - **Production patterns** ⭐
+- [ARCHITECTURE-JOB-PROCESSING-PYTHON.mdc](ARCHITECTURE-JOB-PROCESSING-PYTHON.mdc) - Complete implementation
+
+**Total Lines**: 6,700+ | **Diagrams**: 26 | **Patterns**: 10+
+

@@ -1,0 +1,1376 @@
+---
+description: Production-ready worker patterns, error handling, retry logic, and advanced job processing strategies
+globs: ["**/processors/**", "**/workers/**", "**/*processor*.py", "**/*worker*.py"]
+---
+
+# Advanced Worker Patterns - Production Implementation
+
+> **Related Files:**
+> - Architecture: [Overview](01-architecture-overview.mdc) | [Processor](05-job-processor.mdc)
+> - Reference: [worker-application](../../app/worker-application/) | [worker-indexer](../../app/worker-indexer/)
+
+## Overview
+
+This guide documents advanced patterns from production worker implementations, including lifecycle management, dependency injection, namespace isolation, and graceful shutdown.
+
+**Reference Implementations:**
+- [`app/worker-application/`](../../app/worker-application/) - Main job processor (11 processors)
+- [`app/worker-indexer/`](../../app/worker-indexer/) - Indexing worker (3 processors)
+
+---
+
+## Table of Contents
+
+1. [Application Lifecycle Management](#application-lifecycle-management)
+2. [Factory-Based Dependency Injection](#factory-based-dependency-injection)
+3. [Processor Registration Pattern](#processor-registration-pattern)
+4. [Namespace Isolation with Managed Redis](#namespace-isolation-with-managed-redis)
+5. [Feature Flag Integration](#feature-flag-integration)
+6. [Coroutine Scope Management](#coroutine-scope-management)
+7. [Configuration Management](#configuration-management)
+8. [Observability & Tracing](#observability--tracing)
+9. [Graceful Shutdown](#graceful-shutdown)
+10. [Manager Pattern](#manager-pattern)
+
+---
+
+## Application Lifecycle Management
+
+### Startup Event Listener
+
+**Pattern**: Start job consumer when application starts up
+
+**Kotlin Implementation:**
+```kotlin
+// worker/event/MainApplicationStartupEventListener.kt
+@Singleton
+class MainApplicationStartupEventListener(
+  private val jobConsumer: JobConsumer
+) : ApplicationEventListener<ApplicationStartupEvent> {
+  
+  companion object {
+    private val logger = MainApplicationStartupEventListener::class.logger()
+  }
+  
+  override fun onApplicationEvent(event: ApplicationStartupEvent) {
+    logger.info { "worker application started" }
+    jobConsumer.start()  // Start polling SQS queues
+  }
+}
+```
+
+**Python Implementation:**
+```python
+# app/events/startup.py
+from fastapi import FastAPI
+from queue.job_consumer import JobConsumer
+import logging
+
+logger = logging.getLogger(__name__)
+
+class StartupEventHandler:
+    def __init__(self, job_consumer: JobConsumer):
+        self.job_consumer = job_consumer
+    
+    async def on_startup(self):
+        """Called when application starts"""
+        logger.info("Worker application starting up")
+        await self.job_consumer.start()
+        logger.info("Job consumer started successfully")
+
+# Usage with FastAPI
+app = FastAPI()
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize worker on startup"""
+    consumer = get_job_consumer()  # Get from DI container
+    handler = StartupEventHandler(consumer)
+    await handler.on_startup()
+```
+
+**Key Benefits:**
+- ✅ Automatic consumer startup
+- ✅ No manual initialization needed
+- ✅ Fails fast if dependencies missing
+- ✅ Centralized startup logic
+
+### Shutdown Event Listener
+
+**Pattern**: Gracefully close all resources on shutdown
+
+**Kotlin Implementation:**
+```kotlin
+// worker/event/MainApplicationShutdownEventListener.kt
+@Singleton
+class MainApplicationShutdownEventListener(
+  private val redisson: RedissonClient,
+  private val jobConsumer: JobConsumer,
+  private val qdrantClient: QdrantClient  // Example: Vector DB
+) : ApplicationEventListener<ApplicationShutdownEvent> {
+  
+  companion object {
+    private val logger = MainApplicationShutdownEventListener::class.logger()
+  }
+  
+  override fun onApplicationEvent(event: ApplicationShutdownEvent) {
+    with(logger) {
+      info("Worker application shutting down")
+      
+      // Stop consumer first (stop processing new messages)
+      jobConsumer.stop().also {
+        info("Job consumer stopped")
+      }
+      
+      // Close Redis connections
+      redisson.shutdown().also {
+        info("Redis client closed")
+      }
+      
+      // Close other resources
+      qdrantClient.close().also {
+        info("Qdrant client closed")
+      }
+    }
+  }
+}
+```
+
+**Python Implementation:**
+```python
+# app/events/shutdown.py
+import logging
+from typing import List
+import asyncio
+
+logger = logging.getLogger(__name__)
+
+class ShutdownEventHandler:
+    def __init__(
+        self,
+        job_consumer,
+        redis_client,
+        db_engine,
+        other_resources: List = None
+    ):
+        self.job_consumer = job_consumer
+        self.redis_client = redis_client
+        self.db_engine = db_engine
+        self.other_resources = other_resources or []
+    
+    async def on_shutdown(self):
+        """Gracefully shutdown all resources"""
+        logger.info("Worker application shutting down")
+        
+        try:
+            # 1. Stop consumer (finish current jobs)
+            logger.info("Stopping job consumer...")
+            await self.job_consumer.stop()
+            logger.info("Job consumer stopped")
+            
+            # 2. Close Redis connections
+            logger.info("Closing Redis connections...")
+            await self.redis_client.close()
+            logger.info("Redis connections closed")
+            
+            # 3. Close database connections
+            logger.info("Closing database connections...")
+            self.db_engine.dispose()
+            logger.info("Database connections closed")
+            
+            # 4. Close other resources
+            for resource in self.other_resources:
+                try:
+                    if hasattr(resource, 'close'):
+                        await resource.close()
+                    logger.info(f"Closed {resource.__class__.__name__}")
+                except Exception as e:
+                    logger.error(f"Error closing resource: {e}")
+            
+            logger.info("Graceful shutdown complete")
+        except Exception as e:
+            logger.error(f"Error during shutdown: {e}")
+
+# Usage with FastAPI
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Cleanup on shutdown"""
+    handler = ShutdownEventHandler(
+        job_consumer=get_job_consumer(),
+        redis_client=get_redis_client(),
+        db_engine=get_db_engine(),
+        other_resources=[vector_db_client]
+    )
+    await handler.on_shutdown()
+```
+
+**Shutdown Order:**
+1. **Stop consumer** - No new messages
+2. **Wait for in-flight jobs** - Complete current work
+3. **Close external connections** - Redis, DB, APIs
+4. **Cleanup resources** - Files, locks, temp data
+
+---
+
+## Factory-Based Dependency Injection
+
+### Factory Pattern for Job Components
+
+**Pattern**: Centralize component creation in factory classes
+
+**Kotlin Implementation:**
+```kotlin
+// worker/runtime/factory/JobFactory.kt
+@Factory
+class JobFactory {
+  
+  @Singleton
+  fun provideSqsAsyncClient(awsConfig: AwsConfig): SqsAsyncClient {
+    return SqsAsyncClient.builder()
+      .region(Region.of(awsConfig.region))
+      .credentialsProvider(DefaultCredentialsProvider.create())
+      .apply {
+        awsConfig.endpointOverride?.takeIf { it.isNotEmpty() }?.let {
+          endpointOverride(URI.create(it))
+        }
+      }
+      .build()
+  }
+  
+  @Singleton
+  fun provideJobProducer(
+    client: SqsAsyncClient,
+    config: SqsConfig
+  ): JobProducer {
+    return CoroutineJobProducer(
+      sqs = client,
+      config = JobProducerConfig(config.producerUrls)
+    )
+  }
+  
+  @Singleton
+  fun provideJobConsumer(
+    sqs: SqsAsyncClient,
+    config: SqsConfig,
+    // Inject all processors
+    emailProcessor: EmailProcessor,
+    dataProcessor: DataProcessor,
+    reportProcessor: ReportProcessor
+  ): JobConsumer {
+    return CoroutineJobConsumer(
+      sqs = sqs,
+      config = JobConsumerConfig(config.consumerUrls),
+      processors = listOf(
+        emailProcessor,
+        dataProcessor,
+        reportProcessor
+      )
+    )
+  }
+  
+  @Singleton
+  fun provideEmailProcessor(
+    redis: RedissonClient,
+    jobManager: JobManager,
+    emailService: EmailService
+  ): EmailProcessor {
+    return EmailProcessor(
+      redis = ManagedRedisson.create(
+        redis,
+        namespace = Keyspace.EMAIL_PROCESSOR
+      ),
+      jobManager = jobManager,
+      emailService = emailService
+    )
+  }
+}
+```
+
+**Python Implementation:**
+```python
+# factories/job_factory.py
+from typing import List
+from dependency_injector import containers, providers
+
+class JobFactory(containers.DeclarativeContainer):
+    """Factory for creating job processing components"""
+    
+    # Configuration
+    config = providers.Configuration()
+    
+    # SQS Client
+    sqs_client = providers.Singleton(
+        boto3.client,
+        'sqs',
+        region_name=config.aws.region,
+        endpoint_url=config.aws.endpoint_url,
+    )
+    
+    # Redis Client
+    redis_client = providers.Singleton(
+        redis.Redis,
+        host=config.redis.host,
+        port=config.redis.port,
+        decode_responses=True,
+    )
+    
+    # Job Repository
+    job_repository = providers.Factory(
+        JobRepository,
+        session=providers.Dependency(),
+    )
+    
+    # Job Manager
+    job_manager = providers.Singleton(
+        JobManager,
+        repository=job_repository,
+        redis_client=redis_client,
+    )
+    
+    # Job Producer
+    job_producer = providers.Singleton(
+        JobProducer,
+        sqs_client=sqs_client,
+        queue_urls=config.sqs.producer_urls,
+    )
+    
+    # Job Processors
+    email_processor = providers.Singleton(
+        EmailProcessor,
+        redis_client=redis_client,
+        job_manager=job_manager,
+        namespace='EMAIL_PROCESSOR',
+    )
+    
+    data_processor = providers.Singleton(
+        DataProcessor,
+        redis_client=redis_client,
+        job_manager=job_manager,
+        namespace='DATA_PROCESSOR',
+    )
+    
+    # Job Consumer (aggregates processors)
+    job_consumer = providers.Singleton(
+        JobConsumer,
+        sqs_client=sqs_client,
+        queue_urls=config.sqs.consumer_urls,
+        processors=providers.List(
+            email_processor,
+            data_processor,
+        ),
+    )
+```
+
+**Key Patterns:**
+- ✅ Single source of truth for dependencies
+- ✅ Type-safe construction
+- ✅ Easy testing with mocks
+- ✅ Lazy initialization
+- ✅ Clear dependency graph
+
+---
+
+## Processor Registration Pattern
+
+### Multi-Processor Registration
+
+**Pattern**: Register multiple processors in a single consumer
+
+**Kotlin Example (11 Processors):**
+```kotlin
+@Singleton
+fun provideJobConsumer(
+  config: SqsConfig,
+  sqs: SqsAsyncClient,
+  codeReviewProcessor: CodeReviewJobProcessor,
+  codeReviewReplyJobProcessor: CodeReviewReplyJobProcessor,
+  groupMemberUpdatedJobProcessor: OrgMemberUpdatedJobProcessor,
+  installationCreatedPayloadProcessor: InstallationCreatedPayloadProcessor,
+  installationDeleteJobProcessor: InstallationDeleteJobProcessor,
+  pullRequestCommandJobProcessor: PullRequestCommandJobProcessor,
+  syncRepositoriesProcessor: SyncRepositoriesProcessor,
+  indexCleanUpJobProcessor: IndexCleanUpJobProcessor,
+  ruleSuggestionJobProcessor: RuleSuggestionJobProcessor,
+  localCodeReviewProcessor: LocalCodeReviewProcessor,
+  createCodeReviewCommentJobProcessor: CreateCodeReviewCommentJobProcessor
+): JobConsumer {
+  return CoroutineJobConsumer(
+    sqs = sqs,
+    config = JobConsumerConfig(config.consumerUrls),
+    processors = listOf(
+      codeReviewProcessor,
+      codeReviewReplyJobProcessor,
+      groupMemberUpdatedJobProcessor,
+      installationCreatedPayloadProcessor,
+      installationDeleteJobProcessor,
+      pullRequestCommandJobProcessor,
+      syncRepositoriesProcessor,
+      indexCleanUpJobProcessor,
+      ruleSuggestionJobProcessor,
+      localCodeReviewProcessor,
+      createCodeReviewCommentJobProcessor
+    )
+  )
+}
+```
+
+**Python Implementation:**
+```python
+# main.py
+from queue.job_consumer import JobConsumer
+from processors import (
+    EmailProcessor,
+    DataProcessor,
+    ReportProcessor,
+    NotificationProcessor,
+    AnalyticsProcessor,
+)
+
+class WorkerApplication:
+    def __init__(self, factory: JobFactory):
+        self.factory = factory
+        self.consumer = None
+    
+    def register_processors(self) -> List[BaseJobProcessor]:
+        """Register all job processors"""
+        return [
+            # Email related
+            self.factory.email_processor(),
+            self.factory.email_batch_processor(),
+            
+            # Data processing
+            self.factory.data_import_processor(),
+            self.factory.data_export_processor(),
+            self.factory.data_transform_processor(),
+            
+            # Reports
+            self.factory.report_generation_processor(),
+            self.factory.report_distribution_processor(),
+            
+            # Notifications
+            self.factory.notification_processor(),
+            self.factory.webhook_processor(),
+            
+            # Analytics
+            self.factory.analytics_processor(),
+            self.factory.metrics_processor(),
+        ]
+    
+    async def start(self):
+        """Start worker with all processors"""
+        processors = self.register_processors()
+        
+        self.consumer = JobConsumer(
+            sqs_client=self.factory.sqs_client(),
+            queue_urls=self.factory.config.sqs.consumer_urls,
+            processors=processors,
+            parallelism=10,
+        )
+        
+        await self.consumer.start()
+```
+
+**Dynamic Registration:**
+```python
+# Advanced: Plugin-style processor registration
+class ProcessorRegistry:
+    def __init__(self):
+        self._processors: List[BaseJobProcessor] = []
+    
+    def register(self, processor: BaseJobProcessor):
+        """Register a processor"""
+        self._processors.append(processor)
+        logger.info(f"Registered processor: {processor.kind}")
+    
+    def get_all(self) -> List[BaseJobProcessor]:
+        """Get all registered processors"""
+        return self._processors
+    
+    def get_by_kind(self, kind: str) -> Optional[BaseJobProcessor]:
+        """Get processor by kind"""
+        for processor in self._processors:
+            if processor.kind == kind:
+                return processor
+        return None
+
+# Usage
+registry = ProcessorRegistry()
+registry.register(EmailProcessor(...))
+registry.register(DataProcessor(...))
+
+consumer = JobConsumer(
+    sqs_client=sqs,
+    queue_urls=queue_urls,
+    processors=registry.get_all(),
+)
+```
+
+---
+
+## Namespace Isolation with Managed Redis
+
+### Per-Processor Redis Namespaces
+
+**Pattern**: Isolate Redis keys by processor to prevent collisions
+
+**Kotlin Implementation:**
+```kotlin
+// Creating processors with isolated namespaces
+@Singleton
+fun provideEmailProcessor(
+  redis: RedissonClient,
+  jobManager: JobManager
+): EmailProcessor {
+  return EmailProcessor(
+    redis = ManagedRedisson.create(
+      client = redis,
+      namespace = DefaultKeyspace.EMAIL_PROCESSOR  // Isolated namespace
+    ),
+    jobManager = jobManager
+  )
+}
+
+@Singleton
+fun provideDataProcessor(
+  redis: RedissonClient,
+  jobManager: JobManager
+): DataProcessor {
+  return DataProcessor(
+    redis = ManagedRedisson.create(
+      client = redis,
+      namespace = DefaultKeyspace.DATA_PROCESSOR  // Different namespace
+    ),
+    jobManager = jobManager
+  )
+}
+
+// Keyspace enum for namespace management
+enum class DefaultKeyspace : Keyspace<DefaultKeyspace> {
+  EMAIL_PROCESSOR,
+  DATA_PROCESSOR,
+  REPORT_PROCESSOR,
+  NOTIFICATION_PROCESSOR,
+  INDEXING_FILE_PROCESSOR,
+  INDEXING_REPO_PROCESSOR,
+  JOB_MANAGER,
+  // ... more namespaces
+}
+```
+
+**Python Implementation:**
+```python
+# redis/managed_redis.py
+class ManagedRedis:
+    """Redis client with automatic key namespacing"""
+    
+    def __init__(self, redis_client: redis.Redis, namespace: str):
+        self.redis = redis_client
+        self.namespace = namespace
+    
+    def _key(self, *parts) -> str:
+        """Generate namespaced key"""
+        key_parts = [self.namespace] + [str(p) for p in parts]
+        return ":".join(key_parts)
+    
+    def set(self, key: str, value, ttl: int = None):
+        """Set value with namespace"""
+        namespaced_key = self._key(key)
+        if ttl:
+            self.redis.setex(namespaced_key, ttl, value)
+        else:
+            self.redis.set(namespaced_key, value)
+    
+    def get(self, key: str):
+        """Get value with namespace"""
+        return self.redis.get(self._key(key))
+    
+    def lock(self, key: str, timeout: int = 10):
+        """Get distributed lock with namespace"""
+        return Lock(self.redis, self._key(key), timeout=timeout)
+
+# Namespace enum
+class RedisNamespace(str, Enum):
+    EMAIL_PROCESSOR = "EMAIL_PROCESSOR"
+    DATA_PROCESSOR = "DATA_PROCESSOR"
+    REPORT_PROCESSOR = "REPORT_PROCESSOR"
+    INDEXING_FILE_PROCESSOR = "INDEXING_FILE_PROCESSOR"
+    INDEXING_REPO_PROCESSOR = "INDEXING_REPO_PROCESSOR"
+    JOB_MANAGER = "JOB_MANAGER"
+
+# Factory creates managed instances
+class JobFactory:
+    def email_processor(self):
+        return EmailProcessor(
+            redis=ManagedRedis(
+                redis_client=self.redis_client(),
+                namespace=RedisNamespace.EMAIL_PROCESSOR
+            ),
+            job_manager=self.job_manager()
+        )
+    
+    def data_processor(self):
+        return DataProcessor(
+            redis=ManagedRedis(
+                redis_client=self.redis_client(),
+                namespace=RedisNamespace.DATA_PROCESSOR
+            ),
+            job_manager=self.job_manager()
+        )
+```
+
+**Key Benefits:**
+```
+Without Namespace:
+message:123  (which processor?)
+lock:456     (lock for what?)
+
+With Namespace:
+EMAIL_PROCESSOR:message:123
+DATA_PROCESSOR:message:456
+INDEXING_FILE_PROCESSOR:lock:789
+```
+
+**Namespace Organization:**
+```python
+# Best practice: Organize namespaces by domain
+class RedisNamespace(str, Enum):
+    # Job Processing
+    JOB_MANAGER = "JOB_MANAGER"
+    
+    # Email Domain
+    EMAIL_PROCESSOR = "EMAIL_PROCESSOR"
+    EMAIL_BATCH_PROCESSOR = "EMAIL_BATCH_PROCESSOR"
+    
+    # Data Domain
+    DATA_IMPORT_PROCESSOR = "DATA_IMPORT_PROCESSOR"
+    DATA_EXPORT_PROCESSOR = "DATA_EXPORT_PROCESSOR"
+    
+    # Indexing Domain
+    INDEXING_REPO_PROCESSOR = "INDEXING_REPO_PROCESSOR"
+    INDEXING_FILE_PROCESSOR = "INDEXING_FILE_PROCESSOR"
+    REINDEXING_PROCESSOR = "REINDEXING_PROCESSOR"
+```
+
+---
+
+## Feature Flag Integration
+
+### Feature-Gated Processors
+
+**Pattern**: Enable/disable processors with feature flags
+
+**Kotlin Implementation:**
+```kotlin
+class IndexingFileProcessor(
+  redis: ManagedRedisson,
+  private val featureFlagManager: FeatureFlagManager,
+  private val indexingManager: IndexingManager,
+  private val jobManager: JobManager,
+  override val kind: String = PayloadTag.INDEXING_FILE.kind
+) : AbstractExactlyOneJobProcessor<IndexingFilePayload>(IndexingFilePayload::class, redis) {
+  
+  override suspend fun process(payload: IndexingFilePayload): Boolean {
+    // Feature flag check at start
+    if (!featureFlagManager.isEnabled(FeatureFlagKey.ENABLE_INDEXING_KNOWLEDGE_BASE_PROCESSORS.name)) {
+      logger.info { "Indexing processor disabled by feature flag" }
+      return true  // Skip processing
+    }
+    
+    // Continue with normal processing...
+    val jobId = payload.jobId
+    if (jobId != null && !jobManager.canRun(jobId)) {
+      return true
+    }
+    
+    return try {
+      jobId?.let { jobManager.updateJobStatus(jobId, JobStatus.RUNNING) }
+      indexingManager.index(payload)
+      jobId?.let { jobManager.updateJobStatus(jobId, JobStatus.SUCCESS) }
+      true
+    } catch (e: Exception) {
+      jobId?.let { jobManager.updateJobStatus(jobId, JobStatus.FAILED) }
+      false
+    }
+  }
+}
+```
+
+**Python Implementation:**
+```python
+# processors/base_processor.py
+class FeatureFlaggedProcessor(BaseJobProcessor):
+    """Base processor with feature flag support"""
+    
+    def __init__(
+        self,
+        kind: str,
+        redis_client: redis.Redis,
+        feature_flag_manager,
+        feature_key: str,
+        **kwargs
+    ):
+        super().__init__(kind, redis_client, **kwargs)
+        self.feature_flag_manager = feature_flag_manager
+        self.feature_key = feature_key
+    
+    async def process_message(self, message: dict) -> bool:
+        """Process with feature flag check"""
+        # Check feature flag first
+        if not self.feature_flag_manager.is_enabled(self.feature_key):
+            logger.info(f"Processor {self.kind} disabled by feature flag")
+            return True  # Skip but return success
+        
+        # Continue with normal processing
+        return await super().process_message(message)
+
+# processors/indexing_processor.py
+class IndexingFileProcessor(FeatureFlaggedProcessor):
+    def __init__(
+        self,
+        redis_client,
+        feature_flag_manager,
+        indexing_manager,
+        job_manager,
+    ):
+        super().__init__(
+            kind="indexing_file",
+            redis_client=redis_client,
+            feature_flag_manager=feature_flag_manager,
+            feature_key="ENABLE_INDEXING_PROCESSORS",
+        )
+        self.indexing_manager = indexing_manager
+        self.job_manager = job_manager
+    
+    async def process_payload(self, payload: dict) -> bool:
+        job_id = payload.get("job_id")
+        
+        if job_id and not self.job_manager.can_run(job_id):
+            return True
+        
+        try:
+            if job_id:
+                self.job_manager.update_job_status(job_id, JobStatus.RUNNING)
+            
+            await self.indexing_manager.index(payload)
+            
+            if job_id:
+                self.job_manager.update_job_status(job_id, JobStatus.SUCCESS)
+            return True
+        except Exception as e:
+            logger.error(f"Indexing failed: {e}")
+            if job_id:
+                self.job_manager.update_job_status(job_id, JobStatus.FAILED)
+            return False
+
+# Feature flag manager
+class FeatureFlagManager:
+    """Simple feature flag manager"""
+    
+    def __init__(self, redis_client: redis.Redis):
+        self.redis = redis_client
+        self._cache = {}
+    
+    def is_enabled(self, key: str) -> bool:
+        """Check if feature is enabled"""
+        # Check cache first
+        if key in self._cache:
+            return self._cache[key]
+        
+        # Check Redis
+        value = self.redis.get(f"feature_flag:{key}")
+        if value is not None:
+            enabled = value.lower() in ('true', '1', 'yes')
+            self._cache[key] = enabled
+            return enabled
+        
+        # Default to False if not set
+        return False
+    
+    def enable(self, key: str):
+        """Enable a feature"""
+        self.redis.set(f"feature_flag:{key}", "true")
+        self._cache[key] = True
+    
+    def disable(self, key: str):
+        """Disable a feature"""
+        self.redis.set(f"feature_flag:{key}", "false")
+        self._cache[key] = False
+```
+
+---
+
+## Coroutine Scope Management
+
+### Centralized Coroutine Scope
+
+**Pattern**: Single coroutine scope with exception handling
+
+**Kotlin Implementation:**
+```kotlin
+@Factory
+class CoroutineFactory {
+  
+  @Singleton
+  fun provideSupervisorJob(): CompletableJob {
+    return SupervisorJob()  // Doesn't cancel siblings on failure
+  }
+  
+  @Singleton
+  fun provideCoroutineScope(
+    supervisorJob: CompletableJob
+  ): CoroutineScope {
+    val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+      logger.error(throwable) {
+        "Uncaught coroutine exception: ${throwable.message}"
+      }
+    }
+    return CoroutineScope(Dispatchers.IO + exceptionHandler + supervisorJob)
+  }
+}
+```
+
+**Python Implementation:**
+```python
+# factories/coroutine_factory.py
+import asyncio
+import logging
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+class CoroutineScopeManager:
+    """Manages application-wide coroutine scope"""
+    
+    def __init__(self):
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._tasks: set = set()
+    
+    def get_loop(self) -> asyncio.AbstractEventLoop:
+        """Get or create event loop"""
+        if self._loop is None or self._loop.is_closed():
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+            
+            # Set custom exception handler
+            self._loop.set_exception_handler(self._exception_handler)
+        
+        return self._loop
+    
+    def _exception_handler(self, loop, context):
+        """Handle uncaught exceptions in coroutines"""
+        exception = context.get('exception')
+        message = context.get('message', 'Unhandled exception in coroutine')
+        
+        logger.error(
+            f"Coroutine exception: {message}",
+            exc_info=exception
+        )
+    
+    def create_task(self, coro, name: str = None):
+        """Create a task with tracking"""
+        loop = self.get_loop()
+        task = loop.create_task(coro, name=name)
+        
+        # Track task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        
+        return task
+    
+    async def shutdown(self):
+        """Cancel all tasks and close loop"""
+        logger.info(f"Shutting down {len(self._tasks)} tasks")
+        
+        # Cancel all pending tasks
+        for task in self._tasks:
+            task.cancel()
+        
+        # Wait for cancellation
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        
+        # Close loop
+        if self._loop:
+            self._loop.close()
+
+# Usage in application
+scope_manager = CoroutineScopeManager()
+
+# Create long-running tasks
+scope_manager.create_task(
+    job_consumer.start(),
+    name="job_consumer"
+)
+
+scope_manager.create_task(
+    metrics_collector.run(),
+    name="metrics_collector"
+)
+
+# On shutdown
+await scope_manager.shutdown()
+```
+
+---
+
+## Configuration Management
+
+### Type-Safe Configuration
+
+**Kotlin Implementation:**
+```kotlin
+@ConfigurationProperties("app")
+class AppConfiguration {
+  
+  @ConfigurationProperties("database")
+  data class DatabaseConfig @ConfigurationInject constructor(
+    val url: String,
+    val replicaUrl: String,
+    val username: String,
+    val password: String,
+    val pool: DatabasePoolConfig
+  )
+  
+  @ConfigurationProperties("database.pool")
+  data class DatabasePoolConfig @ConfigurationInject constructor(
+    val primaryMaxPoolSize: Int,
+    val replicaMaxPoolSize: Int
+  )
+  
+  @ConfigurationProperties("redis")
+  data class RedisConfig @ConfigurationInject constructor(
+    val hosts: String,
+    val user: String,
+    val password: String,
+    val ssl: Boolean = false,
+    val timeout: Int
+  )
+  
+  @ConfigurationProperties("aws.sqs")
+  data class SqsConfig @ConfigurationInject constructor(
+    val consumerUrls: Map<String, String>,
+    val producerUrls: Map<String, String>
+  )
+}
+```
+
+**Python Implementation:**
+```python
+# config/settings.py
+from pydantic import BaseSettings, Field
+from typing import Dict, Optional
+
+class DatabasePoolConfig(BaseSettings):
+    primary_max_pool_size: int = Field(20, env='DB_PRIMARY_POOL_SIZE')
+    replica_max_pool_size: int = Field(10, env='DB_REPLICA_POOL_SIZE')
+
+class DatabaseConfig(BaseSettings):
+    url: str = Field(..., env='DATABASE_URL')
+    replica_url: Optional[str] = Field(None, env='DATABASE_REPLICA_URL')
+    username: str = Field(..., env='DB_USERNAME')
+    password: str = Field(..., env='DB_PASSWORD')
+    pool: DatabasePoolConfig = DatabasePoolConfig()
+    
+    class Config:
+        env_prefix = 'db_'
+
+class RedisConfig(BaseSettings):
+    hosts: str = Field(..., env='REDIS_HOSTS')
+    user: str = Field('default', env='REDIS_USER')
+    password: str = Field(..., env='REDIS_PASSWORD')
+    ssl: bool = Field(False, env='REDIS_SSL')
+    timeout: int = Field(5000, env='REDIS_TIMEOUT')
+    
+    class Config:
+        env_prefix = 'redis_'
+
+class SqsConfig(BaseSettings):
+    consumer_urls: Dict[str, str] = Field(..., env='SQS_CONSUMER_URLS')
+    producer_urls: Dict[str, str] = Field(..., env='SQS_PRODUCER_URLS')
+    
+    class Config:
+        env_prefix = 'sqs_'
+        # Parse JSON for dict fields
+        json_loads = lambda x: json.loads(x) if isinstance(x, str) else x
+
+class AppConfiguration(BaseSettings):
+    environment: str = Field('development', env='ENVIRONMENT')
+    log_level: str = Field('INFO', env='LOG_LEVEL')
+    
+    database: DatabaseConfig = DatabaseConfig()
+    redis: RedisConfig = RedisConfig()
+    sqs: SqsConfig = SqsConfig()
+    
+    class Config:
+        env_file = '.env'
+        env_file_encoding = 'utf-8'
+
+# Usage
+config = AppConfiguration()
+
+# Access with type safety
+print(config.database.pool.primary_max_pool_size)
+print(config.redis.hosts)
+print(config.sqs.consumer_urls['default'])
+```
+
+---
+
+## Observability & Tracing
+
+### Distributed Tracing
+
+**Kotlin Implementation:**
+```kotlin
+import datadog.trace.api.Trace
+
+class IndexingFileProcessor(
+  redis: ManagedRedisson,
+  private val indexingManager: IndexingManager,
+  private val jobManager: JobManager
+) : AbstractExactlyOneJobProcessor<IndexingFilePayload>(IndexingFilePayload::class, redis) {
+  
+  @Trace  // Automatic distributed tracing
+  override suspend fun process(payload: IndexingFilePayload): Boolean {
+    val jobId = payload.jobId
+    
+    return try {
+      jobId?.let { jobManager.updateJobStatus(jobId, JobStatus.RUNNING) }
+      indexingManager.index(payload)  // Traced automatically
+      jobId?.let { jobManager.updateJobStatus(jobId, JobStatus.SUCCESS) }
+      true
+    } catch (e: Exception) {
+      jobId?.let { jobManager.updateJobStatus(jobId, JobStatus.FAILED) }
+      false
+    }
+  }
+}
+```
+
+**Python Implementation:**
+```python
+# observability/tracing.py
+from ddtrace import tracer
+from functools import wraps
+import time
+
+def trace_processor(func):
+    """Decorator for tracing processor methods"""
+    @wraps(func)
+    async def wrapper(self, *args, **kwargs):
+        # Start span
+        with tracer.trace(
+            f"processor.{self.kind}.process",
+            service="worker",
+            resource=self.kind
+        ) as span:
+            # Add tags
+            span.set_tag("processor.kind", self.kind)
+            
+            if args and isinstance(args[0], dict):
+                payload = args[0]
+                if "job_id" in payload:
+                    span.set_tag("job.id", payload["job_id"])
+            
+            start_time = time.time()
+            
+            try:
+                result = await func(self, *args, **kwargs)
+                
+                # Success metrics
+                span.set_tag("result", "success" if result else "failure")
+                span.set_metric("duration_ms", (time.time() - start_time) * 1000)
+                
+                return result
+            except Exception as e:
+                # Error tracking
+                span.set_tag("error", True)
+                span.set_tag("error.type", type(e).__name__)
+                span.set_tag("error.message", str(e))
+                raise
+    
+    return wrapper
+
+# Usage in processor
+class IndexingFileProcessor(BaseJobProcessor):
+    @trace_processor
+    async def process_payload(self, payload: dict) -> bool:
+        job_id = payload.get("job_id")
+        
+        # Processing logic...
+        await self.indexing_manager.index(payload)
+        
+        return True
+```
+
+---
+
+## Graceful Shutdown
+
+### Complete Shutdown Flow
+
+**Python Implementation:**
+```python
+# worker/application.py
+import signal
+import asyncio
+from typing import List
+
+class WorkerApplication:
+    def __init__(
+        self,
+        job_consumer,
+        redis_client,
+        db_engine,
+        resources: List = None
+    ):
+        self.job_consumer = job_consumer
+        self.redis_client = redis_client
+        self.db_engine = db_engine
+        self.resources = resources or []
+        self.shutdown_event = asyncio.Event()
+    
+    def setup_signal_handlers(self):
+        """Setup graceful shutdown on SIGTERM/SIGINT"""
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, self._signal_handler)
+    
+    def _signal_handler(self, signum, frame):
+        """Handle shutdown signals"""
+        logger.info(f"Received signal {signum}, initiating graceful shutdown")
+        self.shutdown_event.set()
+    
+    async def start(self):
+        """Start worker application"""
+        logger.info("Starting worker application")
+        
+        # Setup signal handlers
+        self.setup_signal_handlers()
+        
+        # Start consumer
+        consumer_task = asyncio.create_task(self.job_consumer.start())
+        
+        # Wait for shutdown signal
+        await self.shutdown_event.wait()
+        
+        # Initiate shutdown
+        await self.shutdown()
+        
+        # Wait for consumer to finish
+        await consumer_task
+    
+    async def shutdown(self):
+        """Graceful shutdown sequence"""
+        logger.info("=" * 50)
+        logger.info("GRACEFUL SHUTDOWN INITIATED")
+        logger.info("=" * 50)
+        
+        try:
+            # Step 1: Stop accepting new jobs
+            logger.info("1. Stopping job consumer (no new messages)...")
+            await self.job_consumer.stop()
+            logger.info("✓ Job consumer stopped")
+            
+            # Step 2: Wait for in-flight jobs
+            logger.info("2. Waiting for in-flight jobs to complete...")
+            await self._wait_for_jobs(timeout=30)
+            logger.info("✓ In-flight jobs completed")
+            
+            # Step 3: Close Redis connections
+            logger.info("3. Closing Redis connections...")
+            await self.redis_client.close()
+            logger.info("✓ Redis closed")
+            
+            # Step 4: Close database connections
+            logger.info("4. Closing database connections...")
+            self.db_engine.dispose()
+            logger.info("✓ Database closed")
+            
+            # Step 5: Close other resources
+            logger.info("5. Closing additional resources...")
+            for resource in self.resources:
+                try:
+                    if hasattr(resource, 'close'):
+                        if asyncio.iscoroutinefunction(resource.close):
+                            await resource.close()
+                        else:
+                            resource.close()
+                    logger.info(f"✓ Closed {resource.__class__.__name__}")
+                except Exception as e:
+                    logger.error(f"✗ Error closing {resource.__class__.__name__}: {e}")
+            
+            logger.info("=" * 50)
+            logger.info("GRACEFUL SHUTDOWN COMPLETE")
+            logger.info("=" * 50)
+            
+        except Exception as e:
+            logger.error(f"Error during shutdown: {e}", exc_info=True)
+    
+    async def _wait_for_jobs(self, timeout: int = 30):
+        """Wait for in-flight jobs with timeout"""
+        start = time.time()
+        
+        while time.time() - start < timeout:
+            in_flight = self.job_consumer.get_in_flight_count()
+            if in_flight == 0:
+                return
+            
+            logger.info(f"Waiting for {in_flight} in-flight jobs...")
+            await asyncio.sleep(1)
+        
+        logger.warning(f"Timeout reached, {in_flight} jobs still in-flight")
+
+# main.py
+async def main():
+    # Initialize dependencies
+    factory = JobFactory()
+    
+    app = WorkerApplication(
+        job_consumer=factory.job_consumer(),
+        redis_client=factory.redis_client(),
+        db_engine=factory.db_engine(),
+        resources=[
+            factory.vector_db_client(),
+            factory.s3_client(),
+        ]
+    )
+    
+    # Start application
+    await app.start()
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+---
+
+## Manager Pattern
+
+### Business Logic Separation
+
+**Pattern**: Extract business logic into manager classes
+
+**Structure:**
+```
+worker/
+├── job/                    # Job processors (thin layer)
+│   ├── email_processor.py
+│   └── data_processor.py
+├── manager/               # Business logic (thick layer)
+│   ├── email/
+│   │   ├── email_manager.py
+│   │   └── template_manager.py
+│   ├── data/
+│   │   ├── import_manager.py
+│   │   └── export_manager.py
+│   └── notification/
+│       └── notification_manager.py
+```
+
+**Example:**
+```python
+# manager/email/email_manager.py
+class EmailManager:
+    """Business logic for email operations"""
+    
+    def __init__(self, smtp_service, template_service, analytics_service):
+        self.smtp = smtp_service
+        self.templates = template_service
+        self.analytics = analytics_service
+    
+    async def send_email(
+        self,
+        to: str,
+        template_name: str,
+        context: dict
+    ) -> bool:
+        """Send email with template"""
+        # Validate recipient
+        if not self._is_valid_email(to):
+            raise ValueError(f"Invalid email: {to}")
+        
+        # Load template
+        template = await self.templates.get(template_name)
+        if not template:
+            raise ValueError(f"Template not found: {template_name}")
+        
+        # Render email
+        subject = template.render_subject(context)
+        body = template.render_body(context)
+        
+        # Send via SMTP
+        result = await self.smtp.send(
+            to=to,
+            subject=subject,
+            body=body
+        )
+        
+        # Track analytics
+        await self.analytics.track_email_sent(
+            template=template_name,
+            recipient=to,
+            success=result
+        )
+        
+        return result
+    
+    def _is_valid_email(self, email: str) -> bool:
+        # Email validation logic
+        pass
+
+# processor/email_processor.py
+class EmailProcessor(BaseJobProcessor):
+    """Thin processor layer - delegates to manager"""
+    
+    def __init__(
+        self,
+        redis_client,
+        job_manager,
+        email_manager  # Inject manager
+    ):
+        super().__init__("email_notification", redis_client)
+        self.job_manager = job_manager
+        self.email_manager = email_manager
+    
+    async def process_payload(self, payload: dict) -> bool:
+        job_id = payload["job_id"]
+        
+        try:
+            self.job_manager.update_job_status(job_id, JobStatus.RUNNING)
+            
+            # Delegate to manager
+            await self.email_manager.send_email(
+                to=payload["email"],
+                template_name=payload["template"],
+                context=payload["context"]
+            )
+            
+            self.job_manager.update_job_status(job_id, JobStatus.SUCCESS)
+            return True
+        except Exception as e:
+            logger.error(f"Email processing failed: {e}")
+            self.job_manager.update_job_status(job_id, JobStatus.FAILED)
+            return False
+```
+
+---
+
+## Summary
+
+These advanced patterns from production workers provide:
+
+- ✅ **Lifecycle Management** - Automatic startup/shutdown
+- ✅ **Dependency Injection** - Clean component creation
+- ✅ **Namespace Isolation** - Prevent Redis key collisions
+- ✅ **Feature Flags** - Enable/disable processors dynamically
+- ✅ **Coroutine Management** - Centralized exception handling
+- ✅ **Type-Safe Config** - Validated configuration
+- ✅ **Observability** - Distributed tracing
+- ✅ **Graceful Shutdown** - Clean resource cleanup
+- ✅ **Manager Pattern** - Separated business logic
+
+## Next Steps
+
+- Review: [Job Processor Basics](05-job-processor.mdc)
+- Deploy: [Configuration & Deployment](09-config-deployment.mdc)
+- Test: [Testing Strategies](08-testing.mdc)
+

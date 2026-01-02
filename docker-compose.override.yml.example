@@ -1,0 +1,24 @@
+# Copy this file to docker-compose.override.yml to customize your local setup
+# This file is automatically loaded by docker-compose
+
+version: '3.8'
+
+services:
+  api:
+    # Mount your local code for development (hot reload)
+    volumes:
+      - .:/app
+    # Override command for development
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+    # Add environment variables for local development
+    environment:
+      - DEBUG=true
+
+  worker:
+    # Mount your local code for development
+    volumes:
+      - .:/app
+    # Scale workers for development
+    # deploy:
+    #   replicas: 2
+

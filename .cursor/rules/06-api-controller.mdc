@@ -1,0 +1,538 @@
+---
+description: REST API endpoints, request/response patterns, and FastAPI/Flask controller implementation
+globs: ["**/api/**", "**/*controller*.py", "**/*router*.py", "**/*routes*.py"]
+---
+
+# API Controller - REST Endpoints
+
+> **Related Files:**
+> - ⬆️ Previous: [Job Processor](05-job-processor.mdc)
+> - 🔧 Dependencies: [Job Manager](03-job-manager.mdc) | [Message Queue](04-message-queue.mdc)
+> - 📘 Reference: [Kotlin Implementation](../../app/api-application/src/main/kotlin/c0x12c/app/controller/RuleSuggesterController.kt)
+
+## Purpose
+
+API Controller provides HTTP interface for job management:
+- **Create** jobs and queue for processing
+- **Query** job status with progress
+- **Cancel** jobs and children
+
+## FastAPI Implementation
+
+### Controller Setup
+
+```python
+# api/job_controller.py
+from fastapi import APIRouter, HTTPException, Depends, status
+from pydantic import BaseModel
+from uuid import UUID
+from typing import Optional
+import json
+
+router = APIRouter(prefix="/api/jobs", tags=["jobs"])
+
+# Request/Response Models
+class CreateJobRequest(BaseModel):
+    type: JobType
+    input: Optional[str] = None
+
+class CreateJobResponse(BaseModel):
+    success: bool
+    job_id: Optional[UUID] = None
+    message: Optional[str] = None
+
+class JobStatusResponse(BaseModel):
+    id: UUID
+    type: JobType
+    status: JobStatus
+    progress: Optional[float] = None
+    total_children: int = 0
+    completed_children: int = 0
+    failed_children: int = 0
+    created_at: str
+    updated_at: Optional[str] = None
+    error: Optional[str] = None
+```
+
+### Create & Queue Job
+
+```python
+@router.post("/", response_model=CreateJobResponse, status_code=status.HTTP_201_CREATED)
+async def create_job(
+    request: CreateJobRequest,
+    job_manager: JobManager = Depends(get_job_manager),
+    job_producer: JobProducer = Depends(get_job_producer),
+):
+    """
+    Create a new job and queue it for processing
+    
+    Returns job_id immediately (non-blocking)
+    """
+    try:
+        # Create job in database
+        job = job_manager.create_new_job(
+            job_type=request.type,
+            status=JobStatus.PENDING,
+            input_data=request.input,
+        )
+        
+        if not job:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to create job"
+            )
+        
+        # Create appropriate payload
+        payload = _create_payload_for_job(job)
+        
+        # Send to queue (async, non-blocking)
+        success = await job_producer.send(payload)
+        
+        if not success:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to queue job"
+            )
+        
+        return CreateJobResponse(
+            success=True,
+            job_id=job.id,
+            message=f"Job {job.id} created and queued successfully"
+        )
+        
+    except Exception as e:
+        logger.error(f"Error creating job: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(e)
+        )
+```
+
+### Get Job Status
+
+```python
+@router.get("/{job_id}", response_model=JobStatusResponse)
+async def get_job_status(
+    job_id: UUID,
+    job_manager: JobManager = Depends(get_job_manager),
+    repository: JobRepository = Depends(get_repository),
+):
+    """Get job status with progress information"""
+    job = job_manager.by_id(job_id)
+    
+    if not job:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Job {job_id} not found"
+        )
+    
+    # Calculate progress
+    total_children = repository.count_by_parent_id(job.id)
+    completed = repository.count_by_parent_and_status(job.id, JobStatus.SUCCESS)
+    failed = repository.count_by_parent_and_status(job.id, JobStatus.FAILED)
+    
+    if total_children > 0:
+        progress = ((completed + failed) / total_children) * 100
+    else:
+        progress = 100.0 if job.status == JobStatus.SUCCESS else 0.0
+    
+    return JobStatusResponse(
+        id=job.id,
+        type=job.type,
+        status=job.status,
+        progress=progress,
+        total_children=total_children,
+        completed_children=completed,
+        failed_children=failed,
+        created_at=job.created_at.isoformat(),
+        updated_at=job.updated_at.isoformat() if job.updated_at else None,
+        error=job.error,
+    )
+```
+
+### Cancel Job
+
+```python
+@router.post("/{job_id}/cancel")
+async def cancel_job(
+    job_id: UUID,
+    job_manager: JobManager = Depends(get_job_manager),
+):
+    """Cancel job and all children"""
+    success = job_manager.cancel_job(job_id)
+    
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Job is already being cancelled"
+        )
+    
+    return {
+        "success": True,
+        "message": f"Job {job_id} and children cancelled successfully"
+    }
+```
+
+### List Jobs
+
+```python
+@router.get("/", response_model=List[JobStatusResponse])
+async def list_jobs(
+    status: Optional[JobStatus] = None,
+    type: Optional[JobType] = None,
+    limit: int = 20,
+    offset: int = 0,
+    repository: JobRepository = Depends(get_repository),
+):
+    """List jobs with optional filtering"""
+    # Implement custom query in repository
+    jobs = repository.find_jobs(
+        status=status,
+        type=type,
+        limit=limit,
+        offset=offset
+    )
+    
+    return [
+        JobStatusResponse(
+            id=job.id,
+            type=job.type,
+            status=job.status,
+            created_at=job.created_at.isoformat(),
+            updated_at=job.updated_at.isoformat() if job.updated_at else None,
+        )
+        for job in jobs
+    ]
+```
+
+### Helper Functions
+
+```python
+def _create_payload_for_job(job: JobEntity) -> JobPayload:
+    """Factory to create appropriate payload based on job type"""
+    input_data = json.loads(job.input) if job.input else {}
+    
+    if job.type == JobType.EMAIL_NOTIFICATION:
+        return EmailNotificationPayload(
+            job_id=job.id,
+            email=input_data["email"],
+            subject=input_data["subject"],
+            body=input_data["body"],
+        )
+    elif job.type == JobType.DATA_PROCESSING:
+        return DataProcessingPayload(
+            job_id=job.id,
+            source_url=input_data["source_url"],
+            format=input_data["format"],
+        )
+    else:
+        raise ValueError(f"Unknown job type: {job.type}")
+```
+
+## Dependency Injection
+
+```python
+# api/dependencies.py
+from fastapi import Depends
+from sqlalchemy.orm import Session
+
+def get_db_session() -> Session:
+    """Get database session"""
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+def get_repository(session: Session = Depends(get_db_session)) -> JobRepository:
+    """Get job repository"""
+    return JobRepository(session)
+
+def get_redis_client():
+    """Get Redis client"""
+    return redis.Redis(
+        host=settings.REDIS_HOST,
+        port=settings.REDIS_PORT,
+        decode_responses=True
+    )
+
+def get_job_manager(
+    repository: JobRepository = Depends(get_repository),
+    redis_client = Depends(get_redis_client),
+) -> JobManager:
+    """Get job manager"""
+    return JobManager(repository, redis_client)
+
+def get_sqs_client():
+    """Get SQS client"""
+    return boto3.client(
+        "sqs",
+        region_name=settings.AWS_REGION,
+        endpoint_url=settings.AWS_ENDPOINT_URL,
+    )
+
+def get_job_producer(sqs_client = Depends(get_sqs_client)) -> JobProducer:
+    """Get job producer"""
+    return JobProducer(
+        sqs_client=sqs_client,
+        queue_urls=settings.QUEUE_URLS
+    )
+```
+
+## Error Handling
+
+### Custom Exception Handler
+
+```python
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "success": False,
+            "error": {
+                "code": exc.status_code,
+                "message": exc.detail,
+            }
+        }
+    )
+
+@app.exception_handler(Exception)
+async def general_exception_handler(request: Request, exc: Exception):
+    logger.error(f"Unhandled exception: {exc}", exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "success": False,
+            "error": {
+                "code": 500,
+                "message": "Internal server error"
+            }
+        }
+    )
+```
+
+## Validation
+
+### Input Validation
+
+```python
+from pydantic import BaseModel, validator, Field
+
+class CreateEmailJobRequest(BaseModel):
+    email: str = Field(..., regex=r"^[\w\.-]+@[\w\.-]+\.\w+$")
+    subject: str = Field(..., min_length=1, max_length=200)
+    body: str = Field(..., min_length=1, max_length=10000)
+    
+    @validator("email")
+    def validate_email(cls, v):
+        if "@" not in v:
+            raise ValueError("Invalid email address")
+        return v.lower()
+
+@router.post("/email")
+async def create_email_job(
+    request: CreateEmailJobRequest,
+    job_manager: JobManager = Depends(get_job_manager),
+    job_producer: JobProducer = Depends(get_job_producer),
+):
+    """Create email notification job with validation"""
+    job = job_manager.create_new_job(
+        job_type=JobType.EMAIL_NOTIFICATION,
+        status=JobStatus.PENDING,
+        input_data=json.dumps(request.dict()),
+    )
+    
+    await job_producer.send(EmailNotificationPayload(
+        job_id=job.id,
+        **request.dict()
+    ))
+    
+    return CreateJobResponse(success=True, job_id=job.id)
+```
+
+## Authentication & Authorization
+
+```python
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import Security
+
+security = HTTPBearer()
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Security(security)
+) -> User:
+    """Validate JWT token and return user"""
+    token = credentials.credentials
+    # Validate token and get user
+    user = await auth_service.validate_token(token)
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials"
+        )
+    return user
+
+@router.post("/")
+async def create_job(
+    request: CreateJobRequest,
+    current_user: User = Depends(get_current_user),
+    job_manager: JobManager = Depends(get_job_manager),
+):
+    """Create job (authenticated)"""
+    # Use current_user.id for auditing
+    job = job_manager.create_new_job(...)
+    # ...
+```
+
+## Rate Limiting
+
+```python
+from slowapi import Limiter
+from slowapi.util import get_remote_address
+
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+
+@router.post("/")
+@limiter.limit("10/minute")
+async def create_job(
+    request: Request,
+    job_request: CreateJobRequest,
+    job_manager: JobManager = Depends(get_job_manager),
+):
+    """Create job (rate limited to 10 per minute)"""
+    # ...
+```
+
+## API Documentation
+
+```python
+from fastapi import FastAPI
+
+app = FastAPI(
+    title="Job Processing API",
+    description="Distributed job processing system",
+    version="1.0.0",
+    docs_url="/docs",  # Swagger UI
+    redoc_url="/redoc",  # ReDoc
+)
+
+# Include router
+app.include_router(router)
+
+# Add tags metadata
+tags_metadata = [
+    {
+        "name": "jobs",
+        "description": "Job management operations",
+    },
+]
+
+app = FastAPI(openapi_tags=tags_metadata)
+```
+
+## Testing
+
+```python
+from fastapi.testclient import TestClient
+
+@pytest.fixture
+def client(app):
+    return TestClient(app)
+
+def test_create_job(client, mock_job_manager, mock_job_producer):
+    # Arrange
+    app.dependency_overrides[get_job_manager] = lambda: mock_job_manager
+    app.dependency_overrides[get_job_producer] = lambda: mock_job_producer
+    
+    # Act
+    response = client.post("/api/jobs", json={
+        "type": "email_notification",
+        "input": json.dumps({"email": "test@example.com"})
+    })
+    
+    # Assert
+    assert response.status_code == 201
+    assert response.json()["success"] == True
+    assert "job_id" in response.json()
+
+def test_get_job_status(client, mock_job_manager):
+    # Arrange
+    job_id = uuid4()
+    mock_job_manager.by_id.return_value = JobEntity(
+        id=job_id,
+        type=JobType.EMAIL_NOTIFICATION,
+        status=JobStatus.SUCCESS,
+    )
+    
+    # Act
+    response = client.get(f"/api/jobs/{job_id}")
+    
+    # Assert
+    assert response.status_code == 200
+    assert response.json()["id"] == str(job_id)
+    assert response.json()["status"] == "success"
+```
+
+## Complete Example
+
+```python
+# main.py
+from fastapi import FastAPI
+from api.job_controller import router as job_router
+
+app = FastAPI(title="Job Processing API")
+
+# Include routers
+app.include_router(job_router)
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize on startup"""
+    logger.info("Starting Job Processing API")
+    # Initialize database
+    # Initialize Redis
+    # Initialize SQS
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Cleanup on shutdown"""
+    logger.info("Shutting down Job Processing API")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,  # Development only
+    )
+```
+
+## Best Practices
+
+### ✅ DO
+- Return 201 for resource creation
+- Return job_id immediately (don't wait for processing)
+- Use proper HTTP status codes
+- Validate input with Pydantic
+- Add authentication/authorization
+- Rate limit endpoints
+- Log requests with correlation IDs
+- Use dependency injection
+
+### ❌ DON'T
+- Wait for job completion in endpoint
+- Expose internal errors to clients
+- Skip input validation
+- Allow unlimited requests
+- Return sensitive information
+
+## Next Steps
+- **Understand locking**: [Redis Locking](07-redis-locking.mdc)
+- **Write tests**: [Testing Guide](08-testing.mdc)
+- **Deploy**: [Config & Deployment](09-config-deployment.mdc)

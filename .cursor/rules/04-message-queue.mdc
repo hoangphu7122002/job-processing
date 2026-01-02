@@ -1,0 +1,599 @@
+---
+description: Producer/Consumer patterns, SQS/RabbitMQ integration, and async job dispatch implementation
+globs: ["**/queue/**", "**/*producer*.py", "**/*consumer*.py", "**/*payload*.py"]
+---
+
+# Message Queue - Producer/Consumer Patterns
+
+> **Related Files:**
+> - ⬆️ Previous: [Job Manager](03-job-manager.mdc)
+> - ➡️ Next: [Job Processor](05-job-processor.mdc)
+> - 🔧 Dependencies: [Repository](02-repository-layer.mdc)
+> - 📘 Reference: [Kotlin Implementation](../../core/module-sqs/)
+
+## Purpose
+
+Message Queue decouples job creation from execution using async messaging:
+- **Producer**: Sends job payloads to queue
+- **Consumer**: Polls queue and dispatches to processors
+- **Supports**: SQS, RabbitMQ, Redis Queue
+
+## Job Payload Pattern
+
+### Base Interface
+
+```python
+# queue/job_payload.py
+from dataclasses import dataclass, asdict
+from typing import Optional
+from uuid import UUID
+
+@dataclass
+class JobPayload:
+    """Base class for all job payloads"""
+    kind: str  # Identifies payload type for routing
+    queue_tag: str = "default"  # Queue routing key
+    
+    def to_dict(self) -> dict:
+        """Serialize to dictionary for JSON encoding"""
+        return asdict(self)
+```
+
+### Concrete Payloads
+
+```python
+@dataclass
+class EmailNotificationPayload(JobPayload):
+    job_id: UUID
+    email: str
+    subject: str
+    body: str
+    
+    def __init__(self, job_id: UUID, email: str, subject: str, body: str):
+        super().__init__(kind="email_notification")
+        self.job_id = job_id
+        self.email = email
+        self.subject = subject
+        self.body = body
+
+
+@dataclass
+class DataProcessingPayload(JobPayload):
+    job_id: UUID
+    source_url: str
+    format: str
+    
+    def __init__(self, job_id: UUID, source_url: str, format: str):
+        super().__init__(kind="data_processing", queue_tag="priority")
+        self.job_id = job_id
+        self.source_url = source_url
+        self.format = format
+```
+
+## Job Producer
+
+### SQS Implementation
+
+```python
+# queue/job_producer.py
+import boto3
+import json
+from typing import Optional
+import logging
+
+logger = logging.getLogger(__name__)
+
+class JobProducer:
+    """Sends job payloads to SQS queues"""
+    
+    def __init__(self, sqs_client, queue_urls: dict):
+        """
+        Args:
+            sqs_client: boto3 SQS client
+            queue_urls: Map of queue_tag -> queue_url
+                        {"default": "https://...", "priority": "https://..."}
+        """
+        self.sqs = sqs_client
+        self.queue_urls = queue_urls
+    
+    async def send(
+        self,
+        payload: JobPayload,
+        delay_seconds: Optional[int] = None
+    ) -> bool:
+        """
+        Send payload to appropriate queue based on queue_tag
+        
+        Args:
+            payload: Job payload to send
+            delay_seconds: Optional delay (1-899 seconds)
+        
+        Returns:
+            True if sent successfully, False otherwise
+        """
+        queue_url = self.queue_urls.get(payload.queue_tag)
+        if not queue_url:
+            logger.warning(f"Queue URL not found for tag: {payload.queue_tag}")
+            return False
+        
+        try:
+            message_body = json.dumps(payload.to_dict(), default=str)
+            
+            kwargs = {
+                "QueueUrl": queue_url,
+                "MessageBody": message_body,
+            }
+            
+            # Add delay if specified (must be 1-899)
+            if delay_seconds and 1 <= delay_seconds <= 899:
+                kwargs["DelaySeconds"] = delay_seconds
+            
+            self.sqs.send_message(**kwargs)
+            logger.info(f"Sent {payload.kind} to {payload.queue_tag} queue")
+            return True
+            
+        except Exception as e:
+            logger.error(f"Failed to send payload: {e}")
+            return False
+```
+
+### Usage Example
+
+```python
+# Create SQS client
+sqs_client = boto3.client("sqs", region_name="us-east-1")
+
+# Initialize producer
+producer = JobProducer(
+    sqs_client=sqs_client,
+    queue_urls={
+        "default": "https://sqs.us-east-1.amazonaws.com/123/default-queue",
+        "priority": "https://sqs.us-east-1.amazonaws.com/123/priority-queue",
+    }
+)
+
+# Send job
+payload = EmailNotificationPayload(
+    job_id=job.id,
+    email="user@example.com",
+    subject="Hello",
+    body="Message body",
+)
+
+success = await producer.send(payload)
+if not success:
+    logger.error("Failed to queue job")
+```
+
+### RabbitMQ Alternative
+
+```python
+import pika
+import json
+
+class RabbitMQProducer:
+    def __init__(self, connection_params, exchange_name="jobs"):
+        self.connection = pika.BlockingConnection(connection_params)
+        self.channel = self.connection.channel()
+        self.exchange = exchange_name
+        
+        # Declare exchange
+        self.channel.exchange_declare(
+            exchange=self.exchange,
+            exchange_type="direct",
+            durable=True
+        )
+    
+    def send(self, payload: JobPayload) -> bool:
+        try:
+            message_body = json.dumps(payload.to_dict(), default=str)
+            
+            self.channel.basic_publish(
+                exchange=self.exchange,
+                routing_key=payload.queue_tag,  # Use as routing key
+                body=message_body,
+                properties=pika.BasicProperties(
+                    delivery_mode=2,  # Persistent
+                    content_type="application/json",
+                )
+            )
+            return True
+        except Exception as e:
+            logger.error(f"Failed to send: {e}")
+            return False
+```
+
+## Job Consumer
+
+### SQS Implementation
+
+```python
+# queue/job_consumer.py
+import asyncio
+import json
+import logging
+from typing import List
+
+logger = logging.getLogger(__name__)
+
+class JobConsumer:
+    """Polls SQS queues and dispatches to processors"""
+    
+    def __init__(
+        self,
+        sqs_client,
+        queue_urls: dict,
+        processors: List["BaseJobProcessor"],
+        parallelism: int = 10,
+    ):
+        """
+        Args:
+            sqs_client: boto3 SQS client
+            queue_urls: Map of queue_name -> queue_url
+            processors: List of job processors
+            parallelism: Number of concurrent workers per queue
+        """
+        self.sqs = sqs_client
+        self.queue_urls = queue_urls
+        self.processors = processors
+        self.parallelism = parallelism
+        self.running = False
+    
+    async def start(self):
+        """Start consuming messages from all queues"""
+        self.running = True
+        tasks = []
+        
+        logger.info(f"Starting consumer for queues: {list(self.queue_urls.keys())}")
+        
+        for queue_name, queue_url in self.queue_urls.items():
+            # Launch multiple worker coroutines per queue
+            for i in range(self.parallelism):
+                task = asyncio.create_task(
+                    self._poll_queue(queue_name, queue_url)
+                )
+                tasks.append(task)
+        
+        await asyncio.gather(*tasks, return_exceptions=True)
+    
+    async def stop(self):
+        """Stop consuming messages"""
+        logger.info("Stopping consumer")
+        self.running = False
+    
+    async def _poll_queue(self, queue_name: str, queue_url: str):
+        """Poll messages from SQS queue"""
+        logger.info(f"Worker started for queue: {queue_name}")
+        
+        while self.running:
+            try:
+                # Long polling (20 seconds)
+                response = self.sqs.receive_message(
+                    QueueUrl=queue_url,
+                    MaxNumberOfMessages=10,  # Batch size
+                    WaitTimeSeconds=20,      # Long polling
+                    AttributeNames=["All"],
+                )
+                
+                messages = response.get("Messages", [])
+                
+                for message in messages:
+                    # Process message
+                    if await self._process_message(message):
+                        # Delete if successful
+                        self._delete_message(queue_url, message)
+                    else:
+                        # Change visibility for retry
+                        self._change_visibility(queue_url, message, 0)
+                        
+            except Exception as e:
+                logger.error(f"Error polling queue {queue_name}: {e}")
+                await asyncio.sleep(1)  # Back off on error
+    
+    async def _process_message(self, message: dict) -> bool:
+        """Route message to appropriate processor"""
+        try:
+            logger.info(f"Processing message ID: {message['MessageId']}")
+            
+            # Try each processor until one handles it
+            for processor in self.processors:
+                if await processor.process_message(message):
+                    return True
+            
+            logger.warning(f"No processor handled message: {message['MessageId']}")
+            return False
+            
+        except Exception as e:
+            logger.error(f"Error processing message: {e}")
+            return False
+    
+    def _delete_message(self, queue_url: str, message: dict):
+        """Delete message from queue"""
+        try:
+            self.sqs.delete_message(
+                QueueUrl=queue_url,
+                ReceiptHandle=message["ReceiptHandle"],
+            )
+            logger.info(f"Deleted message: {message['MessageId']}")
+        except Exception as e:
+            logger.error(f"Failed to delete message: {e}")
+    
+    def _change_visibility(self, queue_url: str, message: dict, timeout: int):
+        """Change message visibility timeout"""
+        try:
+            self.sqs.change_message_visibility(
+                QueueUrl=queue_url,
+                ReceiptHandle=message["ReceiptHandle"],
+                VisibilityTimeout=timeout,
+            )
+        except Exception as e:
+            logger.error(f"Failed to change visibility: {e}")
+```
+
+### Usage Example
+
+```python
+# Create consumer with processors
+consumer = JobConsumer(
+    sqs_client=sqs_client,
+    queue_urls={
+        "default": "https://sqs.../default-queue",
+        "priority": "https://sqs.../priority-queue",
+    },
+    processors=[
+        email_processor,
+        data_processor,
+        report_processor,
+    ],
+    parallelism=10,
+)
+
+# Start consuming (runs indefinitely)
+await consumer.start()
+```
+
+## Configuration
+
+### Environment Variables
+
+```python
+# config/settings.py
+import os
+
+class QueueConfig:
+    # SQS Configuration
+    AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
+    AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
+    AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
+    
+    # Queue URLs
+    QUEUE_URLS = {
+        "default": os.getenv("SQS_DEFAULT_QUEUE_URL"),
+        "priority": os.getenv("SQS_PRIORITY_QUEUE_URL"),
+    }
+    
+    # Consumer Settings
+    CONSUMER_PARALLELISM = int(os.getenv("CONSUMER_PARALLELISM", "10"))
+    WAIT_TIME_SECONDS = int(os.getenv("WAIT_TIME_SECONDS", "20"))
+    MAX_MESSAGES = int(os.getenv("MAX_MESSAGES", "10"))
+```
+
+### LocalStack for Development
+
+```yaml
+# docker-compose.yml
+services:
+  localstack:
+    image: localstack/localstack:latest
+    environment:
+      - SERVICES=sqs
+      - DEBUG=1
+      - DATA_DIR=/tmp/localstack/data
+    ports:
+      - "4566:4566"
+    volumes:
+      - "./localstack-data:/tmp/localstack/data"
+```
+
+```python
+# Create queues in LocalStack
+import boto3
+
+sqs = boto3.client(
+    "sqs",
+    region_name="us-east-1",
+    endpoint_url="http://localhost:4566",  # LocalStack
+)
+
+# Create queues
+default_queue = sqs.create_queue(QueueName="default-queue")
+priority_queue = sqs.create_queue(QueueName="priority-queue")
+
+print(f"Default Queue URL: {default_queue['QueueUrl']}")
+print(f"Priority Queue URL: {priority_queue['QueueUrl']}")
+```
+
+## Scaling
+
+### Horizontal Scaling
+
+```
+┌──────────────┐
+│  Worker 1    │
+│  - 10 threads│──┐
+└──────────────┘  │
+                  ├──> SQS Queue (FIFO or Standard)
+┌──────────────┐  │
+│  Worker 2    │  │
+│  - 10 threads│──┤
+└──────────────┘  │
+                  │
+┌──────────────┐  │
+│  Worker 3    │  │
+│  - 10 threads│──┘
+└──────────────┘
+```
+
+**Scale by:**
+- Adding more worker instances
+- Increasing parallelism per worker
+- Using separate queues for different job types
+
+### Queue Sharding
+
+```python
+# Route by job type
+queue_urls = {
+    "email": "https://sqs.../email-queue",
+    "data": "https://sqs.../data-queue",
+    "report": "https://sqs.../report-queue",
+}
+
+# Processor subscribes to specific queue
+email_consumer = JobConsumer(
+    sqs_client=sqs_client,
+    queue_urls={"email": queue_urls["email"]},
+    processors=[email_processor],
+)
+```
+
+## Error Handling
+
+### Dead Letter Queue (DLQ)
+
+```python
+# Configure DLQ when creating queue
+dlq_arn = sqs.get_queue_attributes(
+    QueueUrl=dlq_url,
+    AttributeNames=["QueueArn"]
+)["Attributes"]["QueueArn"]
+
+sqs.set_queue_attributes(
+    QueueUrl=main_queue_url,
+    Attributes={
+        "RedrivePolicy": json.dumps({
+            "deadLetterTargetArn": dlq_arn,
+            "maxReceiveCount": "3"  # Retry 3 times
+        })
+    }
+)
+```
+
+### Retry Strategy
+
+```python
+# In processor
+async def process_payload(self, payload: dict):
+    max_retries = 3
+    retry_count = payload.get("_retry_count", 0)
+    
+    try:
+        await self.do_work(payload)
+    except RetryableError as e:
+        if retry_count < max_retries:
+            # Re-queue with incremented counter
+            payload["_retry_count"] = retry_count + 1
+            await self.producer.send(
+                payload,
+                delay_seconds=2 ** retry_count  # Exponential backoff
+            )
+        else:
+            # Max retries reached, mark as failed
+            self.job_manager.update_job_status(
+                payload["job_id"],
+                JobStatus.FAILED
+            )
+```
+
+## Monitoring
+
+### Metrics to Track
+
+```python
+from prometheus_client import Counter, Histogram
+
+# Define metrics
+messages_received = Counter(
+    "job_messages_received_total",
+    "Total messages received",
+    ["queue_name"]
+)
+
+messages_processed = Counter(
+    "job_messages_processed_total",
+    "Total messages processed successfully",
+    ["queue_name", "payload_kind"]
+)
+
+processing_duration = Histogram(
+    "job_processing_duration_seconds",
+    "Time spent processing messages",
+    ["payload_kind"]
+)
+
+# Use in consumer
+async def _process_message(self, message: dict):
+    messages_received.labels(queue_name="default").inc()
+    
+    with processing_duration.labels(payload_kind=kind).time():
+        success = await processor.process(message)
+    
+    if success:
+        messages_processed.labels(
+            queue_name="default",
+            payload_kind=kind
+        ).inc()
+```
+
+## Testing
+
+### Mock Producer
+
+```python
+from unittest.mock import Mock
+
+def test_send_payload():
+    mock_sqs = Mock()
+    producer = JobProducer(
+        sqs_client=mock_sqs,
+        queue_urls={"default": "https://..."}
+    )
+    
+    payload = EmailNotificationPayload(
+        job_id=uuid4(),
+        email="test@example.com",
+        subject="Test",
+        body="Body"
+    )
+    
+    result = await producer.send(payload)
+    
+    assert result == True
+    assert mock_sqs.send_message.called
+```
+
+### Integration Test with LocalStack
+
+```python
+@pytest.mark.integration
+async def test_producer_consumer_flow():
+    # Setup LocalStack client
+    sqs = boto3.client("sqs", endpoint_url="http://localhost:4566")
+    queue = sqs.create_queue(QueueName="test-queue")
+    queue_url = queue["QueueUrl"]
+    
+    # Create producer and send
+    producer = JobProducer(sqs, {"default": queue_url})
+    payload = EmailNotificationPayload(...)
+    await producer.send(payload)
+    
+    # Create consumer and receive
+    consumer = JobConsumer(sqs, {"default": queue_url}, processors=[...])
+    # ... verify message processed
+```
+
+## Next Steps
+
+- **Create processors**: [Job Processor](05-job-processor.mdc)
+- **Build API**: [API Controller](06-api-controller.mdc)
+- **Write tests**: [Testing Guide](08-testing.mdc)
