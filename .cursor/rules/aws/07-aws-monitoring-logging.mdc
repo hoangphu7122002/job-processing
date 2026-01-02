@@ -1,0 +1,373 @@
+---
+description: CloudWatch setup, metrics, alarms, dashboards, and logging for AWS deployment monitoring
+globs: ["**/monitoring/**", "**/cloudwatch/**", "**/logs/**"]
+---
+
+# AWS Monitoring & Logging
+
+> **Related Files:**
+> - Deployment: [Container Deployment](05-aws-container-deployment.mdc)
+> - Security: [Security & IAM](06-aws-security-iam.mdc)
+
+## Overview
+
+This guide covers setting up CloudWatch for monitoring, logging, metrics, alarms, and dashboards for the AWS deployment.
+
+## CloudWatch Logs
+
+### Log Groups
+
+**Already created in ECS task definitions:**
+- `/ecs/job-processing-api`
+- `/ecs/job-processing-worker`
+
+### Log Retention
+
+```hcl
+# infrastructure/cloudwatch-logs.tf
+
+resource "aws_cloudwatch_log_group" "api" {
+  name              = "/ecs/job-processing-api"
+  retention_in_days = 7
+  
+  tags = {
+    Name = "job-processing-api-logs"
+  }
+}
+
+resource "aws_cloudwatch_log_group" "worker" {
+  name              = "/ecs/job-processing-worker"
+  retention_in_days = 7
+  
+  tags = {
+    Name = "job-processing-worker-logs"
+  }
+}
+
+# RDS logs
+resource "aws_db_instance" "postgres" {
+  # ... other configuration
+  enabled_cloudwatch_logs_exports = ["postgresql", "upgrade"]
+}
+```
+
+## CloudWatch Metrics
+
+### ECS Metrics
+
+**Key Metrics:**
+- `CPUUtilization` - Should be < 80%
+- `MemoryUtilization` - Should be < 85%
+- `RunningTaskCount` - Monitor desired vs running
+- `DesiredTaskCount` - Track scaling
+
+### RDS Metrics
+
+**Key Metrics:**
+- `CPUUtilization` - Should be < 80%
+- `DatabaseConnections` - Monitor connection pool
+- `FreeStorageSpace` - Should be > 20%
+- `ReadLatency` - Should be < 100ms
+- `WriteLatency` - Should be < 100ms
+
+### ElastiCache Metrics
+
+**Key Metrics:**
+- `CPUUtilization` - Should be < 80%
+- `MemoryUtilization` - Should be < 85%
+- `NetworkBytesIn/Out` - Monitor traffic
+- `Evictions` - Should be low
+- `ReplicationLag` - Should be < 1s
+
+### SQS Metrics
+
+**Key Metrics:**
+- `ApproximateNumberOfMessagesVisible` - Queue depth
+- `ApproximateAgeOfOldestMessage` - Message age
+- `NumberOfMessagesSent` - Throughput
+- `NumberOfMessagesReceived` - Consumption rate
+
+## CloudWatch Alarms
+
+### ECS Alarms
+
+```hcl
+# infrastructure/cloudwatch-alarms.tf
+
+# API High CPU
+resource "aws_cloudwatch_metric_alarm" "api_cpu" {
+  alarm_name          = "job-processing-api-high-cpu"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/ECS"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 80
+  alarm_description   = "API CPU utilization is high"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  
+  dimensions = {
+    ClusterName = aws_ecs_cluster.main.name
+    ServiceName = aws_ecs_service.api.name
+  }
+}
+
+# API High Memory
+resource "aws_cloudwatch_metric_alarm" "api_memory" {
+  alarm_name          = "job-processing-api-high-memory"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "MemoryUtilization"
+  namespace           = "AWS/ECS"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 85
+  alarm_description   = "API memory utilization is high"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  
+  dimensions = {
+    ClusterName = aws_ecs_cluster.main.name
+    ServiceName = aws_ecs_service.api.name
+  }
+}
+
+# Worker High CPU
+resource "aws_cloudwatch_metric_alarm" "worker_cpu" {
+  alarm_name          = "job-processing-worker-high-cpu"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/ECS"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 80
+  alarm_description   = "Worker CPU utilization is high"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  
+  dimensions = {
+    ClusterName = aws_ecs_cluster.main.name
+    ServiceName = aws_ecs_service.worker.name
+  }
+}
+```
+
+### RDS Alarms
+
+```hcl
+# RDS High CPU
+resource "aws_cloudwatch_metric_alarm" "rds_cpu" {
+  alarm_name          = "job-processing-rds-high-cpu"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/RDS"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 80
+  alarm_description   = "RDS CPU utilization is high"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  
+  dimensions = {
+    DBInstanceIdentifier = aws_db_instance.postgres.id
+  }
+}
+
+# RDS Low Storage
+resource "aws_cloudwatch_metric_alarm" "rds_storage" {
+  alarm_name          = "job-processing-rds-low-storage"
+  comparison_operator = "LessThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "FreeStorageSpace"
+  namespace           = "AWS/RDS"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 2000000000  # 2GB in bytes
+  alarm_description   = "RDS storage is running low"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  
+  dimensions = {
+    DBInstanceIdentifier = aws_db_instance.postgres.id
+  }
+}
+```
+
+### SQS Alarms
+
+```hcl
+# SQS Queue Depth
+resource "aws_cloudwatch_metric_alarm" "sqs_depth" {
+  alarm_name          = "job-processing-sqs-high-depth"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  namespace           = "AWS/SQS"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 1000
+  alarm_description   = "SQS queue depth is high"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  
+  dimensions = {
+    QueueName = aws_sqs_queue.default.name
+  }
+}
+```
+
+### SNS Topic for Alerts
+
+```hcl
+resource "aws_sns_topic" "alerts" {
+  name = "job-processing-alerts"
+  
+  tags = {
+    Name = "job-processing-alerts"
+  }
+}
+
+resource "aws_sns_topic_subscription" "email" {
+  topic_arn = aws_sns_topic.alerts.arn
+  protocol  = "email"
+  endpoint  = "alerts@example.com"
+}
+```
+
+## CloudWatch Dashboards
+
+### Create Dashboard
+
+```hcl
+resource "aws_cloudwatch_dashboard" "main" {
+  dashboard_name = "job-processing-dashboard"
+  
+  dashboard_body = jsonencode({
+    widgets = [
+      {
+        type   = "metric"
+        x      = 0
+        y      = 0
+        width  = 12
+        height = 6
+        
+        properties = {
+          metrics = [
+            ["AWS/ECS", "CPUUtilization", {"stat": "Average", "label": "API"}],
+            ["AWS/ECS", "CPUUtilization", {"stat": "Average", "label": "Worker"}],
+            ["AWS/RDS", "CPUUtilization", {"stat": "Average", "label": "RDS"}],
+            ["AWS/ElastiCache", "CPUUtilization", {"stat": "Average", "label": "Redis"}]
+          ]
+          period = 300
+          stat   = "Average"
+          region = var.aws_region
+          title  = "CPU Utilization"
+        }
+      },
+      {
+        type   = "metric"
+        x      = 0
+        y      = 6
+        width  = 12
+        height = 6
+        
+        properties = {
+          metrics = [
+            ["AWS/SQS", "ApproximateNumberOfMessagesVisible", {"stat": "Sum", "label": "Queue Depth"}],
+            ["AWS/SQS", "NumberOfMessagesSent", {"stat": "Sum", "label": "Messages Sent"}],
+            ["AWS/SQS", "NumberOfMessagesReceived", {"stat": "Sum", "label": "Messages Received"}]
+          ]
+          period = 300
+          stat   = "Sum"
+          region = var.aws_region
+          title  = "SQS Metrics"
+        }
+      }
+    ]
+  })
+}
+```
+
+## Custom Metrics
+
+### Application Metrics
+
+**Add custom metrics in application:**
+
+```python
+# utils/metrics.py
+import boto3
+from datetime import datetime
+
+cloudwatch = boto3.client('cloudwatch', region_name='us-east-1')
+
+def put_metric(metric_name, value, unit='Count', dimensions=None):
+    """Put custom metric to CloudWatch"""
+    cloudwatch.put_metric_data(
+        Namespace='JobProcessing',
+        MetricData=[{
+            'MetricName': metric_name,
+            'Value': value,
+            'Unit': unit,
+            'Timestamp': datetime.utcnow(),
+            'Dimensions': dimensions or []
+        }]
+    )
+
+# Usage in processors
+def record_job_processed(job_type, duration):
+    put_metric('JobsProcessed', 1, dimensions=[
+        {'Name': 'JobType', 'Value': job_type}
+    ])
+    put_metric('JobDuration', duration, 'Seconds', dimensions=[
+        {'Name': 'JobType', 'Value': job_type}
+    ])
+```
+
+## Log Insights Queries
+
+### Common Queries
+
+**Error Rate:**
+```
+fields @timestamp, @message
+| filter @message like /ERROR/
+| stats count() as error_count by bin(5m)
+```
+
+**Slow Jobs:**
+```
+fields @timestamp, @message
+| filter @message like /Job.*completed/
+| parse @message "Job * completed in * seconds" as job_id, duration
+| filter duration > 10
+| sort duration desc
+```
+
+**API Requests:**
+```
+fields @timestamp, @message
+| filter @message like /POST.*\/api\/v1\/jobs/
+| stats count() as request_count by bin(1m)
+```
+
+## Cost Monitoring
+
+### Billing Alerts
+
+```bash
+# Create billing alarm
+aws cloudwatch put-metric-alarm \
+  --alarm-name billing-alarm \
+  --alarm-description "Alert when estimated charges exceed $500" \
+  --metric-name EstimatedCharges \
+  --namespace AWS/Billing \
+  --statistic Maximum \
+  --period 86400 \
+  --threshold 500 \
+  --comparison-operator GreaterThanThreshold \
+  --evaluation-periods 1
+```
+
+## Next Steps
+
+1. **Set up CI/CD**: [CI/CD](08-aws-cicd.mdc)
+2. **Execute Migration**: [Migration Execution](09-aws-migration-execution.mdc)

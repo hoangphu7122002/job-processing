@@ -1,0 +1,530 @@
+---
+description: Application configuration updates for AWS deployment, removing LocalStack dependencies and adding AWS service integration
+globs: ["**/config/**", "**/settings*.py", "**/.env*"]
+---
+
+# AWS Configuration Updates
+
+> **Related Files:**
+> - Services: [Database Services](02-aws-database-services.mdc) | [Cache Services](03-aws-cache-services.mdc)
+> - Deployment: [Container Deployment](05-aws-container-deployment.mdc)
+
+## Overview
+
+This guide covers updating application configuration to work with AWS services, removing LocalStack-specific code, and integrating with AWS Secrets Manager.
+
+## Configuration Changes Summary
+
+### Remove LocalStack-Specific Configs
+
+**Before (Docker Compose):**
+- `AWS_ENDPOINT_URL=http://localstack:4566`
+- `AWS_ACCESS_KEY_ID=test`
+- `AWS_SECRET_ACCESS_KEY=test`
+- Local queue URLs
+
+**After (AWS):**
+- Remove `AWS_ENDPOINT_URL` (not needed for real AWS)
+- Use IAM roles instead of access keys
+- Real SQS queue URLs
+
+## Step 1: Update Settings Configuration
+
+### Update `config/settings.py`
+
+**Add AWS-specific configuration:**
+
+```python
+# config/settings.py
+import os
+from dataclasses import dataclass
+from typing import Optional
+import boto3
+import json
+
+def get_secret(secret_name: str) -> dict:
+    """Get secret from AWS Secrets Manager"""
+    if os.getenv("ENVIRONMENT") == "production":
+        try:
+            client = boto3.client('secretsmanager', region_name=os.getenv("AWS_REGION", "us-east-1"))
+            response = client.get_secret_value(SecretId=secret_name)
+            return json.loads(response['SecretString'])
+        except Exception as e:
+            # Fallback to environment variables if Secrets Manager unavailable
+            print(f"Warning: Could not fetch secret {secret_name}: {e}")
+            return {}
+    return {}
+
+@dataclass
+class DatabaseConfig:
+    """Database configuration"""
+    url: str = os.getenv("DATABASE_URL", "postgresql://user:pass@localhost:5432/jobs")
+    pool_size: int = int(os.getenv("DB_POOL_SIZE", "20"))
+    max_overflow: int = int(os.getenv("DB_MAX_OVERFLOW", "10"))
+    
+    def __post_init__(self):
+        """Load from Secrets Manager if in production"""
+        if os.getenv("ENVIRONMENT") == "production" and not self.url.startswith("postgresql://"):
+            secret = get_secret("job-processing/database")
+            if secret:
+                self.url = f"postgresql://{secret['username']}:{secret['password']}@{secret['host']}:{secret['port']}/{secret['dbname']}"
+
+@dataclass
+class RedisConfig:
+    """Redis configuration"""
+    host: str = os.getenv("REDIS_HOST", "localhost")
+    port: int = int(os.getenv("REDIS_PORT", "6379"))
+    password: str = os.getenv("REDIS_PASSWORD", "")
+    db: int = int(os.getenv("REDIS_DB", "0"))
+    ssl: bool = os.getenv("REDIS_SSL", "false").lower() == "true"
+    
+    def __post_init__(self):
+        """Load from Secrets Manager if in production"""
+        if os.getenv("ENVIRONMENT") == "production":
+            secret = get_secret("job-processing/redis")
+            if secret:
+                self.host = secret.get("host", self.host)
+                self.port = secret.get("port", self.port)
+                self.password = secret.get("password", self.password)
+                self.ssl = True  # ElastiCache uses SSL
+
+@dataclass
+class QueueConfig:
+    """Message queue configuration"""
+    aws_region: str = os.getenv("AWS_REGION", "us-east-1")
+    aws_endpoint_url: Optional[str] = os.getenv("AWS_ENDPOINT_URL", None)  # None for real AWS
+    aws_access_key_id: Optional[str] = os.getenv("AWS_ACCESS_KEY_ID", None)  # Use IAM roles instead
+    aws_secret_access_key: Optional[str] = os.getenv("AWS_SECRET_ACCESS_KEY", None)  # Use IAM roles instead
+    default_queue_url: str = os.getenv("SQS_DEFAULT_QUEUE_URL", "")
+    priority_queue_url: str = os.getenv("SQS_PRIORITY_QUEUE_URL", "")
+    consumer_parallelism: int = int(os.getenv("CONSUMER_PARALLELISM", "10"))
+    
+    def __post_init__(self):
+        """Remove endpoint URL for production (not needed for real AWS)"""
+        if os.getenv("ENVIRONMENT") == "production":
+            self.aws_endpoint_url = None
+            # IAM roles handle authentication, no need for access keys
+            self.aws_access_key_id = None
+            self.aws_secret_access_key = None
+
+class Settings:
+    """Application settings"""
+    database: DatabaseConfig = DatabaseConfig()
+    redis: RedisConfig = RedisConfig()
+    queue: QueueConfig = QueueConfig()
+    api: APIConfig = APIConfig()
+    worker: WorkerConfig = WorkerConfig()
+    environment: str = os.getenv("ENVIRONMENT", "development")
+    log_level: str = os.getenv("LOG_LEVEL", "INFO")
+
+settings = Settings()
+```
+
+## Step 2: Update Environment Variable Files
+
+### Create `env.aws.example`
+
+```bash
+# env.aws.example
+# AWS Production Configuration Template
+
+# Environment
+ENVIRONMENT=production
+LOG_LEVEL=INFO
+AWS_REGION=us-east-1
+
+# Database (RDS)
+# Will be loaded from Secrets Manager: job-processing/database
+# Format: postgresql://username:password@host:port/dbname
+DATABASE_URL=postgresql://admin:password@rds-endpoint.region.rds.amazonaws.com:5432/jobs
+DB_POOL_SIZE=20
+DB_MAX_OVERFLOW=10
+
+# Redis (ElastiCache)
+# Will be loaded from Secrets Manager: job-processing/redis
+REDIS_HOST=redis-cluster.xxxxx.cache.amazonaws.com
+REDIS_PORT=6379
+REDIS_PASSWORD=password-from-secrets-manager
+REDIS_DB=0
+REDIS_SSL=true
+
+# AWS SQS (Real AWS - No LocalStack)
+# Remove AWS_ENDPOINT_URL for production
+# IAM roles handle authentication (no access keys needed)
+SQS_DEFAULT_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/123456789012/job-processing-default-queue
+SQS_PRIORITY_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/123456789012/job-processing-priority-queue
+
+# Worker Configuration
+CONSUMER_PARALLELISM=10
+
+# API Configuration
+API_HOST=0.0.0.0
+API_PORT=8000
+```
+
+### Update `env.example`
+
+Add comments indicating AWS vs local differences:
+
+```bash
+# env.example
+# Local Development Configuration (Docker Compose)
+
+# Environment
+ENVIRONMENT=development
+LOG_LEVEL=INFO
+
+# Database (Local PostgreSQL)
+DATABASE_URL=postgresql://user:pass@postgres:5432/jobs
+
+# Redis (Local Redis)
+REDIS_HOST=redis
+REDIS_PORT=6379
+REDIS_PASSWORD=
+REDIS_DB=0
+REDIS_SSL=false
+
+# AWS SQS (LocalStack for local development)
+AWS_REGION=us-east-1
+AWS_ENDPOINT_URL=http://localstack:4566  # Remove for AWS production
+AWS_ACCESS_KEY_ID=test  # Use IAM roles for AWS production
+AWS_SECRET_ACCESS_KEY=test  # Use IAM roles for AWS production
+SQS_DEFAULT_QUEUE_URL=http://localstack:4566/000000000000/default-queue
+SQS_PRIORITY_QUEUE_URL=http://localstack:4566/000000000000/priority-queue
+
+# Worker Configuration
+CONSUMER_PARALLELISM=10
+
+# API Configuration
+API_HOST=0.0.0.0
+API_PORT=8000
+```
+
+## Step 3: Update Message Queue Code
+
+### Update `message_queue/producer.py`
+
+**Remove LocalStack endpoint handling:**
+
+```python
+# message_queue/producer.py
+import boto3
+from config.settings import settings
+
+class JobProducer:
+    def __init__(self, sqs_client=None, queue_urls: dict = None):
+        self.sqs_client = sqs_client or self._create_sqs_client()
+        self.queue_urls = queue_urls or {}
+    
+    def _create_sqs_client(self):
+        """Create SQS client"""
+        client_kwargs = {
+            'region_name': settings.queue.aws_region,
+        }
+        
+        # Only add endpoint_url for local development (LocalStack)
+        if settings.queue.aws_endpoint_url:
+            client_kwargs['endpoint_url'] = settings.queue.aws_endpoint_url
+        
+        # Only add credentials if provided (for local development)
+        # In production, use IAM roles
+        if settings.queue.aws_access_key_id and settings.queue.aws_secret_access_key:
+            client_kwargs['aws_access_key_id'] = settings.queue.aws_access_key_id
+            client_kwargs['aws_secret_access_key'] = settings.queue.aws_secret_access_key
+        
+        return boto3.client('sqs', **client_kwargs)
+```
+
+### Update `message_queue/consumer.py`
+
+**Similar changes:**
+
+```python
+# message_queue/consumer.py
+import boto3
+from config.settings import settings
+
+class JobConsumer:
+    def __init__(self, sqs_client=None, queue_urls: dict = None):
+        self.sqs_client = sqs_client or self._create_sqs_client()
+        self.queue_urls = queue_urls or {}
+    
+    def _create_sqs_client(self):
+        """Create SQS client"""
+        client_kwargs = {
+            'region_name': settings.queue.aws_region,
+        }
+        
+        # Only add endpoint_url for local development
+        if settings.queue.aws_endpoint_url:
+            client_kwargs['endpoint_url'] = settings.queue.aws_endpoint_url
+        
+        # Only add credentials if provided (for local development)
+        if settings.queue.aws_access_key_id and settings.queue.aws_secret_access_key:
+            client_kwargs['aws_access_key_id'] = settings.queue.aws_access_key_id
+            client_kwargs['aws_secret_access_key'] = settings.queue.aws_secret_access_key
+        
+        return boto3.client('sqs', **client_kwargs)
+```
+
+## Step 4: Update Redis Client
+
+### Update `utils/redis_client.py`
+
+**Add AWS ElastiCache support:**
+
+```python
+# utils/redis_client.py
+import os
+import redis
+import boto3
+import json
+from config.settings import settings
+
+def get_redis_secret():
+    """Get Redis credentials from Secrets Manager"""
+    if os.getenv("ENVIRONMENT") == "production":
+        try:
+            client = boto3.client('secretsmanager', region_name=os.getenv("AWS_REGION", "us-east-1"))
+            response = client.get_secret_value(SecretId='job-processing/redis')
+            return json.loads(response['SecretString'])
+        except Exception as e:
+            print(f"Warning: Could not fetch Redis secret: {e}")
+            return None
+    return None
+
+def get_redis_client_sync(namespace: str = None):
+    """Get synchronous Redis client (optionally with namespace)"""
+    if os.getenv("ENVIRONMENT") == "production":
+        secret = get_redis_secret()
+        if secret:
+            client = redis.Redis(
+                host=secret['host'],
+                port=secret['port'],
+                password=secret['password'],
+                ssl=settings.redis.ssl,  # True for ElastiCache
+                ssl_cert_reqs=None,
+                decode_responses=True
+            )
+        else:
+            # Fallback to environment variables
+            client = redis.Redis(
+                host=settings.redis.host,
+                port=settings.redis.port,
+                password=settings.redis.password if settings.redis.password else None,
+                ssl=settings.redis.ssl,
+                decode_responses=True
+            )
+    else:
+        # Local development
+        client = redis.Redis(
+            host=settings.redis.host,
+            port=settings.redis.port,
+            password=settings.redis.password if settings.redis.password else None,
+            db=settings.redis.db,
+            decode_responses=True
+        )
+    
+    if namespace:
+        from utils.redis_client import NamespacedRedisClient
+        return NamespacedRedisClient(client, namespace)
+    return client
+```
+
+## Step 5: Update API Dependencies
+
+### Update `api/dependencies.py`
+
+**Update SQS client creation:**
+
+```python
+# api/dependencies.py
+from fastapi import Depends
+from sqlalchemy.orm import Session
+import boto3
+
+from repository.database import get_db_session
+from repository.job_repository import JobRepository
+from manager.job_manager import JobManager
+from message_queue.producer import JobProducer
+from utils.redis_client import get_redis_client_sync
+from config.settings import settings
+
+def get_sqs_client():
+    """Get SQS client instance"""
+    client_kwargs = {
+        'region_name': settings.queue.aws_region,
+    }
+
+    # Only add endpoint_url for local development
+    if settings.queue.aws_endpoint_url:
+        client_kwargs['endpoint_url'] = settings.queue.aws_endpoint_url
+
+    # Only add credentials if provided (for local development)
+    # In production, IAM roles handle authentication
+    if settings.queue.aws_access_key_id and settings.queue.aws_secret_access_key:
+        client_kwargs['aws_access_key_id'] = settings.queue.aws_access_key_id
+        client_kwargs['aws_secret_access_key'] = settings.queue.aws_secret_access_key
+
+    return boto3.client('sqs', **client_kwargs)
+```
+
+## Step 6: Create Secrets Manager Helper
+
+### Create `config/secrets.py`
+
+```python
+# config/secrets.py
+"""
+AWS Secrets Manager integration
+"""
+import os
+import boto3
+import json
+from typing import Dict, Optional
+from functools import lru_cache
+
+@lru_cache(maxsize=10)
+def get_secret(secret_name: str, region: str = None) -> Dict:
+    """
+    Get secret from AWS Secrets Manager
+    
+    Args:
+        secret_name: Name of the secret
+        region: AWS region (defaults to AWS_REGION env var)
+    
+    Returns:
+        Dictionary containing secret values
+    """
+    if os.getenv("ENVIRONMENT") != "production":
+        # Return empty dict for non-production (use env vars)
+        return {}
+    
+    try:
+        region = region or os.getenv("AWS_REGION", "us-east-1")
+        client = boto3.client('secretsmanager', region_name=region)
+        response = client.get_secret_value(SecretId=secret_name)
+        return json.loads(response['SecretString'])
+    except Exception as e:
+        print(f"Warning: Could not fetch secret {secret_name}: {e}")
+        return {}
+
+def get_database_config() -> Dict:
+    """Get database configuration from Secrets Manager"""
+    return get_secret("job-processing/database")
+
+def get_redis_config() -> Dict:
+    """Get Redis configuration from Secrets Manager"""
+    return get_secret("job-processing/redis")
+```
+
+## Step 7: Update Docker Compose (Keep for Local Dev)
+
+### Update `docker-compose.yml`
+
+**Add comments indicating AWS differences:**
+
+```yaml
+# docker-compose.yml
+# Local Development Configuration
+# For AWS production, use ECS/EKS instead
+
+services:
+  api:
+    environment:
+      # Local development uses LocalStack
+      AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      # In AWS production, remove these and use IAM roles
+      
+  worker:
+    environment:
+      # Same as API
+      AWS_ENDPOINT_URL: http://localstack:4566
+      # In AWS production, remove these
+```
+
+## Step 8: Configuration Validation
+
+### Create `config/validation.py`
+
+```python
+# config/validation.py
+"""
+Configuration validation for AWS deployment
+"""
+import os
+from config.settings import settings
+
+def validate_aws_config():
+    """Validate AWS configuration"""
+    errors = []
+    
+    if os.getenv("ENVIRONMENT") == "production":
+        # Check required AWS settings
+        if not settings.queue.aws_region:
+            errors.append("AWS_REGION is required")
+        
+        if not settings.queue.default_queue_url:
+            errors.append("SQS_DEFAULT_QUEUE_URL is required")
+        
+        if not settings.queue.priority_queue_url:
+            errors.append("SQS_PRIORITY_QUEUE_URL is required")
+        
+        # Warn if LocalStack configs are present
+        if settings.queue.aws_endpoint_url:
+            print("Warning: AWS_ENDPOINT_URL is set but not needed for production")
+        
+        if settings.queue.aws_access_key_id:
+            print("Warning: AWS_ACCESS_KEY_ID is set. Consider using IAM roles instead")
+    
+    if errors:
+        raise ValueError(f"Configuration errors: {', '.join(errors)}")
+    
+    return True
+
+# Call on module import
+if os.getenv("ENVIRONMENT") == "production":
+    validate_aws_config()
+```
+
+## Testing Configuration
+
+### Test Locally with AWS Services
+
+```bash
+# Set environment to production
+export ENVIRONMENT=production
+export AWS_REGION=us-east-1
+
+# Set real AWS credentials (temporary, use IAM roles in production)
+export AWS_ACCESS_KEY_ID=your-key
+export AWS_SECRET_ACCESS_KEY=your-secret
+
+# Set real queue URLs
+export SQS_DEFAULT_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/123456789012/default-queue
+export SQS_PRIORITY_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/123456789012/priority-queue
+
+# Test application
+python -m api.main
+```
+
+## Migration Checklist
+
+- [ ] Update `config/settings.py` with AWS support
+- [ ] Create `env.aws.example` template
+- [ ] Update `message_queue/producer.py` to handle AWS
+- [ ] Update `message_queue/consumer.py` to handle AWS
+- [ ] Update `utils/redis_client.py` for ElastiCache
+- [ ] Create `config/secrets.py` helper
+- [ ] Update `api/dependencies.py`
+- [ ] Test configuration locally
+- [ ] Verify Secrets Manager integration
+- [ ] Document configuration differences
+
+## Next Steps
+
+1. **Set up Container Deployment**: [Container Deployment](05-aws-container-deployment.mdc)
+2. **Configure Security**: [Security & IAM](06-aws-security-iam.mdc)
+3. **Set up Monitoring**: [Monitoring](07-aws-monitoring-logging.mdc)

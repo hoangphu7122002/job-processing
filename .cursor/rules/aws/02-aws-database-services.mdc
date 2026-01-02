@@ -1,0 +1,452 @@
+---
+description: RDS PostgreSQL setup, configuration, backups, and database migration for AWS deployment
+globs: ["**/rds*", "**/database*", "**/postgres*"]
+---
+
+# AWS Database Services - RDS PostgreSQL
+
+> **Related Files:**
+> - Infrastructure: [Infrastructure Setup](01-aws-infrastructure-setup.mdc)
+> - Configuration: [Configuration](04-aws-configuration.mdc)
+
+## Overview
+
+This guide covers setting up Amazon RDS PostgreSQL for the job processing system, including Multi-AZ deployment, backups, and migration from Docker Compose.
+
+## Prerequisites
+
+- VPC and subnets created
+- Security groups configured
+- Database subnet group created
+
+## Step 1: Create DB Subnet Group
+
+### Purpose
+RDS requires a subnet group to know which subnets to use (must span at least 2 AZs).
+
+### Terraform Example
+
+```hcl
+# infrastructure/rds.tf
+
+# DB Subnet Group
+resource "aws_db_subnet_group" "main" {
+  name       = "job-processing-db-subnet-group"
+  subnet_ids = aws_subnet.data[*].id
+  
+  tags = {
+    Name = "job-processing-db-subnet-group"
+  }
+}
+```
+
+### AWS CLI Example
+
+```bash
+aws rds create-db-subnet-group \
+  --db-subnet-group-name job-processing-db-subnet-group \
+  --db-subnet-group-description "Subnet group for job processing database" \
+  --subnet-ids subnet-xxx subnet-yyy
+```
+
+## Step 2: Create DB Parameter Group (Optional)
+
+### Purpose
+Customize PostgreSQL configuration parameters.
+
+### Terraform Example
+
+```hcl
+# DB Parameter Group
+resource "aws_db_parameter_group" "postgres" {
+  family = "postgres14"
+  name   = "job-processing-postgres-params"
+  
+  parameter {
+    name  = "shared_preload_libraries"
+    value = "pg_stat_statements"
+  }
+  
+  parameter {
+    name  = "log_statement"
+    value = "all"
+  }
+  
+  parameter {
+    name  = "log_min_duration_statement"
+    value = "1000"  # Log queries > 1 second
+  }
+  
+  tags = {
+    Name = "job-processing-postgres-params"
+  }
+}
+```
+
+## Step 3: Create RDS PostgreSQL Instance
+
+### Configuration
+
+**Specifications:**
+- **Engine**: PostgreSQL 14.x
+- **Instance Class**: `db.t3.medium` (start small, scale up)
+- **Multi-AZ**: Yes (for production HA)
+- **Storage**: 20GB (auto-scaling enabled)
+- **Storage Type**: gp3 (SSD)
+- **Backup Retention**: 7 days
+- **Public Access**: No (private subnet only)
+- **Encryption**: Enabled at rest
+
+### Terraform Example
+
+```hcl
+# RDS Instance
+resource "aws_db_instance" "postgres" {
+  identifier             = "job-processing-db"
+  engine                 = "postgres"
+  engine_version         = "14.9"
+  instance_class         = "db.t3.medium"
+  allocated_storage      = 20
+  max_allocated_storage  = 100  # Auto-scaling
+  storage_type           = "gp3"
+  storage_encrypted      = true
+  
+  db_name  = "jobs"
+  username = "admin"
+  password = var.db_password  # From Secrets Manager or variable
+  
+  vpc_security_group_ids = [aws_security_group.rds.id]
+  db_subnet_group_name   = aws_db_subnet_group.main.name
+  parameter_group_name   = aws_db_parameter_group.postgres.name
+  
+  # Multi-AZ for high availability
+  multi_az = true
+  
+  # Backup configuration
+  backup_retention_period = 7
+  backup_window          = "03:00-04:00"
+  maintenance_window     = "mon:04:00-mon:05:00"
+  
+  # Performance Insights
+  performance_insights_enabled = true
+  performance_insights_retention_period = 7
+  
+  # Monitoring
+  enabled_cloudwatch_logs_exports = ["postgresql", "upgrade"]
+  monitoring_interval = 60
+  monitoring_role_arn = aws_iam_role.rds_monitoring.arn
+  
+  # Deletion protection
+  deletion_protection = true
+  skip_final_snapshot = false
+  final_snapshot_identifier = "job-processing-db-final-snapshot-${formatdate("YYYY-MM-DD-hhmm", timestamp())}"
+  
+  tags = {
+    Name = "job-processing-database"
+    Environment = "production"
+  }
+}
+
+# Output endpoint
+output "rds_endpoint" {
+  value = aws_db_instance.postgres.endpoint
+}
+```
+
+### AWS CLI Example
+
+```bash
+aws rds create-db-instance \
+  --db-instance-identifier job-processing-db \
+  --db-instance-class db.t3.medium \
+  --engine postgres \
+  --engine-version 14.9 \
+  --master-username admin \
+  --master-user-password <password> \
+  --allocated-storage 20 \
+  --storage-type gp3 \
+  --db-name jobs \
+  --vpc-security-group-ids sg-xxx \
+  --db-subnet-group-name job-processing-db-subnet-group \
+  --multi-az \
+  --backup-retention-period 7 \
+  --storage-encrypted \
+  --no-publicly-accessible
+```
+
+## Step 4: Store Credentials in Secrets Manager
+
+### Create Secret
+
+```hcl
+# infrastructure/secrets.tf
+resource "aws_secretsmanager_secret" "database" {
+  name = "job-processing/database"
+  
+  tags = {
+    Name = "job-processing-database-secret"
+  }
+}
+
+resource "aws_secretsmanager_secret_version" "database" {
+  secret_id = aws_secretsmanager_secret.database.id
+  secret_string = jsonencode({
+    username = aws_db_instance.postgres.username
+    password = var.db_password
+    host     = aws_db_instance.postgres.address
+    port     = aws_db_instance.postgres.port
+    dbname   = aws_db_instance.postgres.db_name
+    engine   = "postgresql"
+  })
+}
+```
+
+### Retrieve Secret in Application
+
+```python
+# config/secrets.py
+import boto3
+import json
+from typing import Dict
+
+def get_database_secret() -> Dict:
+    """Get database credentials from AWS Secrets Manager"""
+    client = boto3.client('secretsmanager', region_name='us-east-1')
+    response = client.get_secret_value(SecretId='job-processing/database')
+    return json.loads(response['SecretString'])
+
+# Usage
+db_secret = get_database_secret()
+DATABASE_URL = f"postgresql://{db_secret['username']}:{db_secret['password']}@{db_secret['host']}:{db_secret['port']}/{db_secret['dbname']}"
+```
+
+## Step 5: Database Migration
+
+### Update Flyway Configuration
+
+**`flyway.conf` for RDS:**
+```properties
+flyway.url=jdbc:postgresql://rds-endpoint.region.rds.amazonaws.com:5432/jobs
+flyway.user=admin
+flyway.password=password-from-secrets-manager
+flyway.locations=filesystem:/flyway/sql
+flyway.baselineOnMigrate=true
+```
+
+### Run Migrations
+
+**Option 1: Using Flyway Docker Container**
+
+```bash
+docker run --rm \
+  -v $(pwd)/migrations:/flyway/sql \
+  -v $(pwd)/flyway.conf:/flyway/conf/flyway.conf \
+  flyway/flyway:latest \
+  -url=jdbc:postgresql://rds-endpoint.region.rds.amazonaws.com:5432/jobs \
+  -user=admin \
+  -password=$(aws secretsmanager get-secret-value --secret-id job-processing/database --query SecretString --output text | jq -r .password) \
+  migrate
+```
+
+**Option 2: Using Local Flyway**
+
+```bash
+# Install Flyway
+brew install flyway  # macOS
+
+# Run migration
+flyway -url=jdbc:postgresql://rds-endpoint.region.rds.amazonaws.com:5432/jobs \
+  -user=admin \
+  -password=<password> \
+  -locations=filesystem:./migrations \
+  migrate
+```
+
+**Option 3: From ECS Task (One-time)**
+
+```bash
+# Create a one-time ECS task to run migrations
+aws ecs run-task \
+  --cluster job-processing \
+  --task-definition flyway-migration \
+  --launch-type FARGATE \
+  --network-configuration "awsvpcConfiguration={subnets=[subnet-xxx],securityGroups=[sg-xxx],assignPublicIp=DISABLED}"
+```
+
+## Step 6: Data Migration (If Needed)
+
+### Export from Local Database
+
+```bash
+# Export schema and data
+pg_dump -h localhost -U user -d jobs \
+  --format=custom \
+  --file=backup.dump
+
+# Or SQL format
+pg_dump -h localhost -U user -d jobs > backup.sql
+```
+
+### Import to RDS
+
+```bash
+# Using pg_restore (for custom format)
+pg_restore -h rds-endpoint.region.rds.amazonaws.com \
+  -U admin \
+  -d jobs \
+  --no-owner \
+  --no-privileges \
+  backup.dump
+
+# Or using psql (for SQL format)
+psql -h rds-endpoint.region.rds.amazonaws.com \
+  -U admin \
+  -d jobs \
+  < backup.sql
+```
+
+### Verify Data
+
+```bash
+psql -h rds-endpoint.region.rds.amazonaws.com -U admin -d jobs -c "SELECT COUNT(*) FROM jobs;"
+```
+
+## Step 7: Connection String Configuration
+
+### Update Application Configuration
+
+**`config/settings.py`:**
+```python
+import os
+import boto3
+import json
+
+def get_database_url():
+    """Get database URL from Secrets Manager or environment"""
+    if os.getenv("ENVIRONMENT") == "production":
+        # Read from Secrets Manager
+        client = boto3.client('secretsmanager', region_name=os.getenv("AWS_REGION", "us-east-1"))
+        response = client.get_secret_value(SecretId='job-processing/database')
+        secret = json.loads(response['SecretString'])
+        return f"postgresql://{secret['username']}:{secret['password']}@{secret['host']}:{secret['port']}/{secret['dbname']}"
+    else:
+        # Use environment variable for local development
+        return os.getenv("DATABASE_URL", "postgresql://user:pass@localhost:5432/jobs")
+
+@dataclass
+class DatabaseConfig:
+    url: str = get_database_url()
+    pool_size: int = int(os.getenv("DB_POOL_SIZE", "20"))
+    max_overflow: int = int(os.getenv("DB_MAX_OVERFLOW", "10"))
+```
+
+## Monitoring and Maintenance
+
+### CloudWatch Metrics
+
+Key metrics to monitor:
+- **CPUUtilization**: Should be < 80%
+- **DatabaseConnections**: Monitor connection pool usage
+- **FreeStorageSpace**: Should be > 20%
+- **ReadLatency**: Should be < 100ms
+- **WriteLatency**: Should be < 100ms
+
+### Automated Backups
+
+- **Backup Window**: Configured during creation
+- **Retention**: 7 days (adjustable)
+- **Point-in-Time Recovery**: Enabled by default
+
+### Manual Snapshots
+
+```bash
+# Create snapshot
+aws rds create-db-snapshot \
+  --db-instance-identifier job-processing-db \
+  --db-snapshot-identifier job-processing-manual-snapshot-$(date +%Y%m%d)
+
+# Restore from snapshot
+aws rds restore-db-instance-from-db-snapshot \
+  --db-instance-identifier job-processing-db-restored \
+  --db-snapshot-identifier job-processing-manual-snapshot-20240101
+```
+
+## Scaling
+
+### Vertical Scaling (Instance Size)
+
+```bash
+# Modify instance class
+aws rds modify-db-instance \
+  --db-instance-identifier job-processing-db \
+  --db-instance-class db.t3.large \
+  --apply-immediately
+```
+
+### Storage Scaling
+
+- Auto-scaling enabled (up to `max_allocated_storage`)
+- Manual scaling also available
+
+### Read Replicas (For Read-Heavy Workloads)
+
+```hcl
+resource "aws_db_instance" "read_replica" {
+  identifier           = "job-processing-db-read-replica"
+  replicate_source_db  = aws_db_instance.postgres.identifier
+  instance_class       = "db.t3.medium"
+  publicly_accessible  = false
+  
+  vpc_security_group_ids = [aws_security_group.rds.id]
+}
+```
+
+## Cost Optimization
+
+### Reserved Instances
+
+- Purchase 1-year or 3-year reserved instances for predictable workloads
+- Can save up to 40% compared to on-demand
+
+### Right-Sizing
+
+- Monitor CPU and memory utilization
+- Scale down if consistently < 30% utilization
+- Use Performance Insights to identify bottlenecks
+
+## Security Best Practices
+
+1. **Encryption**: Enable encryption at rest
+2. **Network**: Use private subnets, security groups
+3. **Credentials**: Store in Secrets Manager, rotate regularly
+4. **Access**: Use IAM database authentication (optional)
+5. **Audit**: Enable CloudWatch logs for PostgreSQL
+
+## Troubleshooting
+
+### Issue: Cannot connect to RDS
+
+**Solutions:**
+- Verify security group allows inbound from application
+- Check VPC and subnet configuration
+- Verify credentials in Secrets Manager
+
+### Issue: High CPU utilization
+
+**Solutions:**
+- Check slow queries in Performance Insights
+- Scale up instance class
+- Optimize queries and indexes
+
+### Issue: Connection pool exhausted
+
+**Solutions:**
+- Increase `pool_size` in application
+- Scale up instance (more connections allowed)
+- Use connection pooling (PgBouncer)
+
+## Next Steps
+
+1. **Set up ElastiCache**: [Cache Services](03-aws-cache-services.mdc)
+2. **Update Configuration**: [Configuration](04-aws-configuration.mdc)
+3. **Deploy Application**: [Container Deployment](05-aws-container-deployment.mdc)

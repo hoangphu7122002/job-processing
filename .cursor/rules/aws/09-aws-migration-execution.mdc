@@ -1,0 +1,350 @@
+---
+description: Step-by-step migration execution plan, testing, validation, and rollback procedures
+globs: ["**/migration/**", "**/deployment/**"]
+---
+
+# AWS Migration Execution
+
+> **Related Files:**
+> - Overview: [AWS Migration Overview](00-aws-migration-overview.mdc)
+> - All previous guides for setup
+
+## Overview
+
+This guide provides the step-by-step execution plan for migrating from Docker Compose to AWS, including testing, validation, and rollback procedures.
+
+## Pre-Migration Checklist
+
+### Infrastructure
+
+- [ ] VPC and networking created
+- [ ] RDS PostgreSQL instance created and accessible
+- [ ] ElastiCache Redis cluster created and accessible
+- [ ] SQS queues created (default, priority, DLQ)
+- [ ] Security groups configured correctly
+- [ ] IAM roles and policies created
+- [ ] Secrets Manager secrets created
+
+### Application
+
+- [ ] Configuration updated for AWS
+- [ ] Code updated (removed LocalStack dependencies)
+- [ ] Docker images built and tested locally
+- [ ] ECR repositories created
+- [ ] Images pushed to ECR
+- [ ] ECS cluster created
+- [ ] Task definitions created
+- [ ] ECS services created
+- [ ] Application Load Balancer configured
+
+### Monitoring
+
+- [ ] CloudWatch log groups created
+- [ ] CloudWatch alarms configured
+- [ ] CloudWatch dashboards created
+- [ ] SNS topics for alerts configured
+
+### Testing
+
+- [ ] Local testing with AWS services completed
+- [ ] Database migrations tested
+- [ ] End-to-end flow tested in AWS
+
+## Migration Strategy
+
+### Option 1: Gradual Migration (Recommended)
+
+**Steps:**
+1. Deploy AWS infrastructure alongside Docker Compose
+2. Test AWS deployment thoroughly
+3. Gradually migrate traffic (10% → 50% → 100%)
+4. Monitor closely at each step
+5. Keep Docker Compose as fallback
+
+### Option 2: Blue-Green Deployment
+
+**Steps:**
+1. Deploy complete AWS environment (blue)
+2. Test thoroughly
+3. Switch DNS/ALB to AWS (green)
+4. Monitor for issues
+5. Rollback to Docker Compose if needed
+
+## Step-by-Step Execution
+
+### Phase 1: Deploy Infrastructure
+
+```bash
+# 1. Deploy infrastructure using Terraform
+cd infrastructure
+terraform init
+terraform plan
+terraform apply
+
+# 2. Verify infrastructure
+aws ec2 describe-vpcs --filters "Name=tag:Name,Values=job-processing-vpc"
+aws rds describe-db-instances --db-instance-identifier job-processing-db
+aws elasticache describe-replication-groups --replication-group-id job-processing-redis
+aws sqs list-queues
+```
+
+### Phase 2: Run Database Migrations
+
+```bash
+# 1. Get database endpoint
+DB_ENDPOINT=$(aws rds describe-db-instances \
+  --db-instance-identifier job-processing-db \
+  --query 'DBInstances[0].Endpoint.Address' \
+  --output text)
+
+# 2. Get database password from Secrets Manager
+DB_PASSWORD=$(aws secretsmanager get-secret-value \
+  --secret-id job-processing/database \
+  --query SecretString \
+  --output text | jq -r .password)
+
+# 3. Run migrations
+flyway -url=jdbc:postgresql://${DB_ENDPOINT}:5432/jobs \
+  -user=admin \
+  -password=${DB_PASSWORD} \
+  -locations=filesystem:./migrations \
+  migrate
+
+# 4. Verify schema
+psql -h ${DB_ENDPOINT} -U admin -d jobs -c "\d jobs"
+```
+
+### Phase 3: Build and Push Images
+
+```bash
+# 1. Login to ECR
+aws ecr get-login-password --region us-east-1 | \
+  docker login --username AWS --password-stdin \
+  ${AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com
+
+# 2. Build and push
+./scripts/build-and-push.sh
+
+# 3. Verify images
+aws ecr describe-images --repository-name job-processing-api
+aws ecr describe-images --repository-name job-processing-worker
+```
+
+### Phase 4: Deploy ECS Services
+
+```bash
+# 1. Update task definitions with latest images
+aws ecs register-task-definition --cli-input-json file://task-definition-api.json
+aws ecs register-task-definition --cli-input-json file://task-definition-worker.json
+
+# 2. Create/update services
+aws ecs create-service --cli-input-json file://service-api.json
+aws ecs create-service --cli-input-json file://service-worker.json
+
+# 3. Wait for services to stabilize
+aws ecs wait services-stable \
+  --cluster job-processing \
+  --services job-processing-api job-processing-worker
+```
+
+### Phase 5: Test Deployment
+
+```bash
+# 1. Get ALB DNS name
+ALB_DNS=$(aws elbv2 describe-load-balancers \
+  --names job-processing-alb \
+  --query 'LoadBalancers[0].DNSName' \
+  --output text)
+
+# 2. Test health endpoint
+curl http://${ALB_DNS}/health
+
+# 3. Test API endpoint
+curl http://${ALB_DNS}/api/v1/jobs \
+  -X POST \
+  -H "Content-Type: application/json" \
+  -d '{"type": "email_notification", "input_data": {"email": "test@example.com"}}'
+
+# 4. Check worker logs
+aws logs tail /ecs/job-processing-worker --follow
+
+# 5. Verify job processing
+# Check database for job status updates
+```
+
+### Phase 6: Monitor and Validate
+
+```bash
+# 1. Check CloudWatch metrics
+aws cloudwatch get-metric-statistics \
+  --namespace AWS/ECS \
+  --metric-name CPUUtilization \
+  --dimensions Name=ServiceName,Value=job-processing-api \
+  --start-time $(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%S) \
+  --end-time $(date -u +%Y-%m-%dT%H:%M:%S) \
+  --period 300 \
+  --statistics Average
+
+# 2. Check logs for errors
+aws logs filter-log-events \
+  --log-group-name /ecs/job-processing-api \
+  --filter-pattern "ERROR"
+
+# 3. Verify alarms
+aws cloudwatch describe-alarms --alarm-names job-processing-api-high-cpu
+```
+
+### Phase 7: Traffic Migration
+
+**If using DNS:**
+
+```bash
+# 1. Update DNS to point to ALB
+# Update Route53 record or DNS provider
+# Point job-processing.example.com to ALB DNS
+
+# 2. Monitor traffic
+# Watch CloudWatch metrics and logs
+
+# 3. Gradually increase traffic
+# Start with 10%, then 50%, then 100%
+```
+
+**If using ALB directly:**
+
+```bash
+# Traffic goes directly to ALB
+# No DNS changes needed
+# Monitor ALB metrics
+```
+
+### Phase 8: Post-Migration Validation
+
+**Checklist:**
+- [ ] API responding correctly
+- [ ] Workers processing jobs
+- [ ] Database queries working
+- [ ] Redis caching working
+- [ ] SQS messages being processed
+- [ ] No errors in logs
+- [ ] Metrics within normal ranges
+- [ ] Costs within budget
+
+## Rollback Plan
+
+### If Issues Occur
+
+**Step 1: Stop AWS Services**
+
+```bash
+# Scale down ECS services
+aws ecs update-service \
+  --cluster job-processing \
+  --service job-processing-api \
+  --desired-count 0
+
+aws ecs update-service \
+  --cluster job-processing \
+  --service job-processing-worker \
+  --desired-count 0
+```
+
+**Step 2: Route Traffic Back**
+
+```bash
+# Update DNS back to Docker Compose
+# Or stop ALB and use Docker Compose directly
+```
+
+**Step 3: Investigate Issues**
+
+```bash
+# Check CloudWatch logs
+aws logs tail /ecs/job-processing-api --since 1h
+
+# Check CloudWatch metrics
+# Review alarms
+# Check RDS and Redis connectivity
+```
+
+**Step 4: Fix and Retry**
+
+- Fix identified issues
+- Test locally
+- Redeploy to AWS
+- Retry migration
+
+## Post-Migration Tasks
+
+### Week 1
+
+- [ ] Monitor metrics daily
+- [ ] Review logs daily
+- [ ] Check costs daily
+- [ ] Verify backups working
+- [ ] Test disaster recovery
+
+### Week 2-4
+
+- [ ] Optimize based on metrics
+- [ ] Right-size instances if needed
+- [ ] Review and optimize costs
+- [ ] Update documentation
+- [ ] Train team on AWS services
+
+### Ongoing
+
+- [ ] Regular security audits
+- [ ] Cost optimization reviews
+- [ ] Performance tuning
+- [ ] Capacity planning
+- [ ] Disaster recovery testing
+
+## Success Criteria
+
+Migration is successful when:
+
+- [ ] All services running on AWS
+- [ ] API responding correctly via ALB
+- [ ] Workers processing jobs from SQS
+- [ ] Database queries working
+- [ ] Redis caching working
+- [ ] Monitoring and alerts configured
+- [ ] Costs within budget
+- [ ] Performance meets requirements
+- [ ] Team trained on AWS services
+- [ ] Documentation updated
+
+## Troubleshooting
+
+### Common Issues
+
+**Issue: Cannot connect to RDS**
+- Check security groups
+- Verify VPC configuration
+- Check credentials in Secrets Manager
+
+**Issue: Workers not processing jobs**
+- Check SQS queue permissions
+- Verify worker task role
+- Check worker logs
+
+**Issue: High latency**
+- Check ALB health
+- Review CloudWatch metrics
+- Check database performance
+
+**Issue: High costs**
+- Review instance sizes
+- Check data transfer
+- Optimize resource usage
+
+## Next Steps
+
+After successful migration:
+
+1. **Optimize**: Right-size instances, optimize queries
+2. **Scale**: Implement auto-scaling policies
+3. **Monitor**: Set up advanced monitoring
+4. **Document**: Update runbooks and documentation
+5. **Train**: Train team on AWS services

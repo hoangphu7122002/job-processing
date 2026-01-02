@@ -1,0 +1,528 @@
+---
+description: AWS infrastructure setup including VPC, networking, subnets, security groups, and foundational components
+globs: ["**/infrastructure/**", "**/terraform/**", "**/vpc*", "**/network*"]
+---
+
+# AWS Infrastructure Setup
+
+> **Related Files:**
+> - Overview: [AWS Migration Overview](00-aws-migration-overview.mdc)
+> - Services: [Database Services](02-aws-database-services.mdc) | [Cache Services](03-aws-cache-services.mdc)
+
+## Overview
+
+This guide covers setting up the foundational AWS infrastructure including VPC, networking, subnets, and security groups required for the job processing system.
+
+## Prerequisites
+
+- AWS account created
+- AWS CLI installed and configured
+- IAM user with VPC, EC2, and networking permissions
+
+## Step 1: Create VPC
+
+### VPC Configuration
+
+**Specifications:**
+- **CIDR Block**: `10.0.0.0/16` (65,536 IP addresses)
+- **DNS Hostnames**: Enabled
+- **DNS Resolution**: Enabled
+- **Tenancy**: Default
+
+### Terraform Example
+
+```hcl
+# infrastructure/vpc.tf
+resource "aws_vpc" "main" {
+  cidr_block           = "10.0.0.0/16"
+  enable_dns_hostnames = true
+  enable_dns_support   = true
+  
+  tags = {
+    Name = "job-processing-vpc"
+    Environment = "production"
+  }
+}
+
+# Get available availability zones
+data "aws_availability_zones" "available" {
+  state = "available"
+}
+```
+
+### AWS CLI Example
+
+```bash
+aws ec2 create-vpc \
+  --cidr-block 10.0.0.0/16 \
+  --tag-specifications 'ResourceType=vpc,Tags=[{Key=Name,Value=job-processing-vpc}]'
+```
+
+## Step 2: Create Subnets
+
+### Subnet Strategy
+
+**Public Subnets** (for ALB, NAT Gateway):
+- `10.0.1.0/24` - us-east-1a
+- `10.0.2.0/24` - us-east-1b
+
+**Private Subnets** (for ECS tasks):
+- `10.0.10.0/24` - us-east-1a
+- `10.0.11.0/24` - us-east-1b
+
+**Data Subnets** (for RDS, ElastiCache):
+- `10.0.20.0/24` - us-east-1a
+- `10.0.21.0/24` - us-east-1b
+
+### Terraform Example
+
+```hcl
+# infrastructure/subnets.tf
+
+# Public Subnets
+resource "aws_subnet" "public" {
+  count             = 2
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = "10.0.${count.index + 1}.0/24"
+  availability_zone = data.aws_availability_zones.available.names[count.index]
+  map_public_ip_on_launch = true
+  
+  tags = {
+    Name = "public-subnet-${count.index + 1}"
+    Type = "public"
+  }
+}
+
+# Private Subnets
+resource "aws_subnet" "private" {
+  count             = 2
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = "10.0.${count.index + 10}.0/24"
+  availability_zone = data.aws_availability_zones.available.names[count.index]
+  
+  tags = {
+    Name = "private-subnet-${count.index + 1}"
+    Type = "private"
+  }
+}
+
+# Data Subnets (for RDS, ElastiCache)
+resource "aws_subnet" "data" {
+  count             = 2
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = "10.0.${count.index + 20}.0/24"
+  availability_zone = data.aws_availability_zones.available.names[count.index]
+  
+  tags = {
+    Name = "data-subnet-${count.index + 1}"
+    Type = "data"
+  }
+}
+```
+
+## Step 3: Create Internet Gateway
+
+### Purpose
+Allows public subnets to access the internet.
+
+### Terraform Example
+
+```hcl
+# infrastructure/internet-gateway.tf
+resource "aws_internet_gateway" "main" {
+  vpc_id = aws_vpc.main.id
+  
+  tags = {
+    Name = "job-processing-igw"
+  }
+}
+
+# Route table for public subnets
+resource "aws_route_table" "public" {
+  vpc_id = aws_vpc.main.id
+  
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.main.id
+  }
+  
+  tags = {
+    Name = "public-route-table"
+  }
+}
+
+resource "aws_route_table_association" "public" {
+  count          = 2
+  subnet_id      = aws_subnet.public[count.index].id
+  route_table_id = aws_route_table.public.id
+}
+```
+
+## Step 4: Create NAT Gateway
+
+### Purpose
+Allows private subnets to access the internet (for pulling images, accessing AWS services).
+
+### Terraform Example
+
+```hcl
+# infrastructure/nat-gateway.tf
+
+# Elastic IP for NAT Gateway
+resource "aws_eip" "nat" {
+  count  = 2
+  domain = "vpc"
+  
+  tags = {
+    Name = "nat-gateway-eip-${count.index + 1}"
+  }
+  
+  depends_on = [aws_internet_gateway.main]
+}
+
+# NAT Gateway
+resource "aws_nat_gateway" "main" {
+  count         = 2
+  allocation_id = aws_eip.nat[count.index].id
+  subnet_id     = aws_subnet.public[count.index].id
+  
+  tags = {
+    Name = "nat-gateway-${count.index + 1}"
+  }
+  
+  depends_on = [aws_internet_gateway.main]
+}
+
+# Route table for private subnets
+resource "aws_route_table" "private" {
+  count  = 2
+  vpc_id = aws_vpc.main.id
+  
+  route {
+    cidr_block     = "0.0.0.0/0"
+    nat_gateway_id = aws_nat_gateway.main[count.index].id
+  }
+  
+  tags = {
+    Name = "private-route-table-${count.index + 1}"
+  }
+}
+
+resource "aws_route_table_association" "private" {
+  count          = 2
+  subnet_id      = aws_subnet.private[count.index].id
+  route_table_id = aws_route_table.private[count.index].id
+}
+```
+
+## Step 5: Create Security Groups
+
+### Security Group Strategy
+
+**ALB Security Group:**
+- Inbound: HTTP (80), HTTPS (443) from 0.0.0.0/0
+- Outbound: All traffic
+
+**API Security Group:**
+- Inbound: Port 8000 from ALB security group
+- Outbound: RDS (5432), Redis (6379), SQS (443), Secrets Manager (443)
+
+**Worker Security Group:**
+- Inbound: None (no direct access)
+- Outbound: RDS (5432), Redis (6379), SQS (443), Secrets Manager (443)
+
+**RDS Security Group:**
+- Inbound: Port 5432 from API and Worker security groups
+- Outbound: None
+
+**Redis Security Group:**
+- Inbound: Port 6379 from API and Worker security groups
+- Outbound: None
+
+### Terraform Example
+
+```hcl
+# infrastructure/security-groups.tf
+
+# ALB Security Group
+resource "aws_security_group" "alb" {
+  name        = "job-processing-alb-sg"
+  description = "Security group for Application Load Balancer"
+  vpc_id      = aws_vpc.main.id
+  
+  ingress {
+    description = "HTTP"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  
+  ingress {
+    description = "HTTPS"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  
+  tags = {
+    Name = "job-processing-alb-sg"
+  }
+}
+
+# API Security Group
+resource "aws_security_group" "api" {
+  name        = "job-processing-api-sg"
+  description = "Security group for API ECS tasks"
+  vpc_id      = aws_vpc.main.id
+  
+  ingress {
+    description     = "API from ALB"
+    from_port       = 8000
+    to_port         = 8000
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb.id]
+  }
+  
+  egress {
+    description = "RDS PostgreSQL"
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    security_groups = [aws_security_group.rds.id]
+  }
+  
+  egress {
+    description = "ElastiCache Redis"
+    from_port   = 6379
+    to_port     = 6379
+    protocol    = "tcp"
+    security_groups = [aws_security_group.redis.id]
+  }
+  
+  egress {
+    description = "HTTPS (SQS, Secrets Manager)"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  
+  tags = {
+    Name = "job-processing-api-sg"
+  }
+}
+
+# Worker Security Group
+resource "aws_security_group" "worker" {
+  name        = "job-processing-worker-sg"
+  description = "Security group for Worker ECS tasks"
+  vpc_id      = aws_vpc.main.id
+  
+  # No inbound rules (workers don't receive direct traffic)
+  
+  egress {
+    description = "RDS PostgreSQL"
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    security_groups = [aws_security_group.rds.id]
+  }
+  
+  egress {
+    description = "ElastiCache Redis"
+    from_port   = 6379
+    to_port     = 6379
+    protocol    = "tcp"
+    security_groups = [aws_security_group.redis.id]
+  }
+  
+  egress {
+    description = "HTTPS (SQS, Secrets Manager)"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  
+  tags = {
+    Name = "job-processing-worker-sg"
+  }
+}
+
+# RDS Security Group
+resource "aws_security_group" "rds" {
+  name        = "job-processing-rds-sg"
+  description = "Security group for RDS PostgreSQL"
+  vpc_id      = aws_vpc.main.id
+  
+  ingress {
+    description     = "PostgreSQL from API"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.api.id]
+  }
+  
+  ingress {
+    description     = "PostgreSQL from Worker"
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    security_groups = [aws_security_group.worker.id]
+  }
+  
+  # No egress rules (RDS doesn't initiate connections)
+  
+  tags = {
+    Name = "job-processing-rds-sg"
+  }
+}
+
+# Redis Security Group
+resource "aws_security_group" "redis" {
+  name        = "job-processing-redis-sg"
+  description = "Security group for ElastiCache Redis"
+  vpc_id      = aws_vpc.main.id
+  
+  ingress {
+    description     = "Redis from API"
+    from_port       = 6379
+    to_port         = 6379
+    protocol        = "tcp"
+    security_groups = [aws_security_group.api.id]
+  }
+  
+  ingress {
+    description     = "Redis from Worker"
+    from_port       = 6379
+    to_port         = 6379
+    protocol        = "tcp"
+    security_groups = [aws_security_group.worker.id]
+  }
+  
+  # No egress rules (Redis doesn't initiate connections)
+  
+  tags = {
+    Name = "job-processing-redis-sg"
+  }
+}
+```
+
+## Step 6: Create VPC Endpoints (Optional)
+
+### Purpose
+Allow private subnets to access AWS services (SQS, Secrets Manager) without going through NAT Gateway (reduces cost and latency).
+
+### Terraform Example
+
+```hcl
+# infrastructure/vpc-endpoints.tf
+
+# SQS VPC Endpoint
+resource "aws_vpc_endpoint" "sqs" {
+  vpc_id            = aws_vpc.main.id
+  service_name      = "com.amazonaws.${var.aws_region}.sqs"
+  vpc_endpoint_type = "Interface"
+  
+  subnet_ids         = aws_subnet.private[*].id
+  security_group_ids = [aws_security_group.api.id, aws_security_group.worker.id]
+  
+  private_dns_enabled = true
+  
+  tags = {
+    Name = "sqs-vpc-endpoint"
+  }
+}
+
+# Secrets Manager VPC Endpoint
+resource "aws_vpc_endpoint" "secretsmanager" {
+  vpc_id            = aws_vpc.main.id
+  service_name      = "com.amazonaws.${var.aws_region}.secretsmanager"
+  vpc_endpoint_type = "Interface"
+  
+  subnet_ids         = aws_subnet.private[*].id
+  security_group_ids = [aws_security_group.api.id, aws_security_group.worker.id]
+  
+  private_dns_enabled = true
+  
+  tags = {
+    Name = "secretsmanager-vpc-endpoint"
+  }
+}
+```
+
+## Verification
+
+### Check VPC
+
+```bash
+aws ec2 describe-vpcs --filters "Name=tag:Name,Values=job-processing-vpc"
+```
+
+### Check Subnets
+
+```bash
+aws ec2 describe-subnets --filters "Name=vpc-id,Values=<vpc-id>"
+```
+
+### Check Security Groups
+
+```bash
+aws ec2 describe-security-groups --filters "Name=vpc-id,Values=<vpc-id>"
+```
+
+### Test Connectivity
+
+```bash
+# Test from private subnet (via NAT Gateway)
+aws ec2 run-instances \
+  --image-id ami-xxx \
+  --instance-type t3.micro \
+  --subnet-id <private-subnet-id> \
+  --security-group-ids <api-sg-id> \
+  --user-data "#!/bin/bash
+    curl -I https://www.google.com
+    aws sqs list-queues --region us-east-1
+  "
+```
+
+## Cost Considerations
+
+**NAT Gateway Costs:**
+- ~$32/month per NAT Gateway
+- ~$0.045 per GB data processed
+- Consider VPC Endpoints for high-traffic services
+
+**VPC Endpoint Costs:**
+- ~$7.20/month per endpoint
+- No data transfer charges
+- More cost-effective for high SQS/Secrets Manager usage
+
+## Next Steps
+
+1. **Create RDS**: [Database Services](02-aws-database-services.mdc)
+2. **Create ElastiCache**: [Cache Services](03-aws-cache-services.mdc)
+3. **Create SQS**: See messaging services guide
+
+## Troubleshooting
+
+### Issue: Cannot access internet from private subnet
+
+**Solution**: Check NAT Gateway route table associations
+
+### Issue: Security group rules not working
+
+**Solution**: Verify security group IDs in ingress/egress rules
+
+### Issue: DNS resolution failing
+
+**Solution**: Ensure `enable_dns_hostnames` and `enable_dns_support` are enabled on VPC

@@ -1,0 +1,578 @@
+---
+description: ECS/EKS container deployment, ECR setup, task definitions, and Application Load Balancer configuration
+globs: ["**/ecs/**", "**/eks/**", "**/ecr/**", "**/dockerfile*", "**/Dockerfile*"]
+---
+
+# AWS Container Deployment
+
+> **Related Files:**
+> - Infrastructure: [Infrastructure Setup](01-aws-infrastructure-setup.mdc)
+> - Configuration: [Configuration](04-aws-configuration.mdc)
+> - Security: [Security & IAM](06-aws-security-iam.mdc)
+
+## Overview
+
+This guide covers deploying the job processing application to AWS using ECS Fargate (recommended) or EKS, including ECR setup, task definitions, and Application Load Balancer.
+
+## Deployment Options
+
+### Option 1: ECS Fargate (Recommended)
+- **Pros**: Simpler, serverless, no EC2 management
+- **Cons**: Less control, higher cost for high CPU workloads
+- **Best for**: Most use cases, easier to start
+
+### Option 2: EKS (Kubernetes)
+- **Pros**: More control, Kubernetes ecosystem, better for complex workloads
+- **Cons**: More complex, requires Kubernetes knowledge
+- **Best for**: Large scale, complex requirements
+
+### Option 3: ECS EC2
+- **Pros**: More control, lower cost for high CPU
+- **Cons**: Need to manage EC2 instances
+- **Best for**: Cost optimization, specific instance requirements
+
+**This guide focuses on ECS Fargate.**
+
+## Step 1: Create ECR Repositories
+
+### Create Repositories
+
+```bash
+# Create repositories
+aws ecr create-repository \
+  --repository-name job-processing-api \
+  --image-scanning-configuration scanOnPush=true \
+  --encryption-configuration encryptionType=AES256
+
+aws ecr create-repository \
+  --repository-name job-processing-worker \
+  --image-scanning-configuration scanOnPush=true \
+  --encryption-configuration encryptionType=AES256
+```
+
+### Terraform Example
+
+```hcl
+# infrastructure/ecr.tf
+
+# API Repository
+resource "aws_ecr_repository" "api" {
+  name                 = "job-processing-api"
+  image_tag_mutability = "MUTABLE"
+  
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+  
+  encryption_configuration {
+    encryption_type = "AES256"
+  }
+  
+  tags = {
+    Name = "job-processing-api"
+  }
+}
+
+# Worker Repository
+resource "aws_ecr_repository" "worker" {
+  name                 = "job-processing-worker"
+  image_tag_mutability = "MUTABLE"
+  
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+  
+  encryption_configuration {
+    encryption_type = "AES256"
+  }
+  
+  tags = {
+    Name = "job-processing-worker"
+  }
+}
+
+# Lifecycle policies
+resource "aws_ecr_lifecycle_policy" "api" {
+  repository = aws_ecr_repository.api.name
+  
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "Keep last 10 images"
+      selection = {
+        tagStatus   = "any"
+        countType   = "imageCountMoreThan"
+        countNumber = 10
+      }
+      action = {
+        type = "expire"
+      }
+    }]
+  })
+}
+```
+
+## Step 2: Build and Push Images
+
+### Build Script
+
+**`scripts/build-and-push.sh`:**
+
+```bash
+#!/bin/bash
+set -e
+
+AWS_REGION=${AWS_REGION:-us-east-1}
+AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+# Login to ECR
+aws ecr get-login-password --region ${AWS_REGION} | \
+  docker login --username AWS --password-stdin ${ECR_REGISTRY}
+
+# Build and push API
+docker build -f docker/Dockerfile.api -t job-processing-api:latest .
+docker tag job-processing-api:latest ${ECR_REGISTRY}/job-processing-api:latest
+docker tag job-processing-api:latest ${ECR_REGISTRY}/job-processing-api:$(git rev-parse --short HEAD)
+docker push ${ECR_REGISTRY}/job-processing-api:latest
+docker push ${ECR_REGISTRY}/job-processing-api:$(git rev-parse --short HEAD)
+
+# Build and push Worker
+docker build -f docker/Dockerfile.worker -t job-processing-worker:latest .
+docker tag job-processing-worker:latest ${ECR_REGISTRY}/job-processing-worker:latest
+docker tag job-processing-worker:latest ${ECR_REGISTRY}/job-processing-worker:$(git rev-parse --short HEAD)
+docker push ${ECR_REGISTRY}/job-processing-worker:latest
+docker push ${ECR_REGISTRY}/job-processing-worker:$(git rev-parse --short HEAD)
+
+echo "Images pushed to ${ECR_REGISTRY}"
+```
+
+## Step 3: Create ECS Cluster
+
+### Terraform Example
+
+```hcl
+# infrastructure/ecs.tf
+
+# ECS Cluster
+resource "aws_ecs_cluster" "main" {
+  name = "job-processing"
+  
+  setting {
+    name  = "containerInsights"
+    value = "enabled"
+  }
+  
+  tags = {
+    Name = "job-processing-cluster"
+  }
+}
+
+# CloudWatch Log Groups
+resource "aws_cloudwatch_log_group" "api" {
+  name              = "/ecs/job-processing-api"
+  retention_in_days = 7
+  
+  tags = {
+    Name = "job-processing-api-logs"
+  }
+}
+
+resource "aws_cloudwatch_log_group" "worker" {
+  name              = "/ecs/job-processing-worker"
+  retention_in_days = 7
+  
+  tags = {
+    Name = "job-processing-worker-logs"
+  }
+}
+```
+
+## Step 4: Create Task Definitions
+
+### API Task Definition
+
+```hcl
+# infrastructure/ecs-api-task.tf
+
+resource "aws_ecs_task_definition" "api" {
+  family                   = "job-processing-api"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "512"
+  memory                   = "1024"
+  execution_role_arn       = aws_iam_role.ecs_execution.arn
+  task_role_arn            = aws_iam_role.ecs_task_api.arn
+  
+  container_definitions = jsonencode([{
+    name  = "api"
+    image = "${aws_ecr_repository.api.repository_url}:latest"
+    
+    portMappings = [{
+      containerPort = 8000
+      protocol      = "tcp"
+    }]
+    
+    environment = [
+      { name = "ENVIRONMENT", value = "production" },
+      { name = "AWS_REGION", value = var.aws_region },
+      { name = "LOG_LEVEL", value = "INFO" }
+    ]
+    
+    secrets = [
+      {
+        name      = "DATABASE_URL"
+        valueFrom = "${aws_secretsmanager_secret.database.arn}:url::"
+      },
+      {
+        name      = "REDIS_HOST"
+        valueFrom = "${aws_secretsmanager_secret.redis.arn}:host::"
+      },
+      {
+        name      = "REDIS_PASSWORD"
+        valueFrom = "${aws_secretsmanager_secret.redis.arn}:password::"
+      },
+      {
+        name      = "SQS_DEFAULT_QUEUE_URL"
+        valueFrom = "${aws_secretsmanager_secret.sqs.arn}:default_queue_url::"
+      },
+      {
+        name      = "SQS_PRIORITY_QUEUE_URL"
+        valueFrom = "${aws_secretsmanager_secret.sqs.arn}:priority_queue_url::"
+      }
+    ]
+    
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        "awslogs-group"         = aws_cloudwatch_log_group.api.name
+        "awslogs-region"        = var.aws_region
+        "awslogs-stream-prefix" = "ecs"
+      }
+    }
+    
+    healthCheck = {
+      command     = ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval    = 30
+      timeout     = 5
+      retries     = 3
+      startPeriod = 60
+    }
+  }])
+  
+  tags = {
+    Name = "job-processing-api-task"
+  }
+}
+```
+
+### Worker Task Definition
+
+```hcl
+# infrastructure/ecs-worker-task.tf
+
+resource "aws_ecs_task_definition" "worker" {
+  family                   = "job-processing-worker"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "1024"
+  memory                   = "2048"
+  execution_role_arn       = aws_iam_role.ecs_execution.arn
+  task_role_arn            = aws_iam_role.ecs_task_worker.arn
+  
+  container_definitions = jsonencode([{
+    name  = "worker"
+    image = "${aws_ecr_repository.worker.repository_url}:latest"
+    
+    environment = [
+      { name = "ENVIRONMENT", value = "production" },
+      { name = "AWS_REGION", value = var.aws_region },
+      { name = "LOG_LEVEL", value = "INFO" },
+      { name = "CONSUMER_PARALLELISM", value = "10" }
+    ]
+    
+    secrets = [
+      {
+        name      = "DATABASE_URL"
+        valueFrom = "${aws_secretsmanager_secret.database.arn}:url::"
+      },
+      {
+        name      = "REDIS_HOST"
+        valueFrom = "${aws_secretsmanager_secret.redis.arn}:host::"
+      },
+      {
+        name      = "REDIS_PASSWORD"
+        valueFrom = "${aws_secretsmanager_secret.redis.arn}:password::"
+      },
+      {
+        name      = "SQS_DEFAULT_QUEUE_URL"
+        valueFrom = "${aws_secretsmanager_secret.sqs.arn}:default_queue_url::"
+      },
+      {
+        name      = "SQS_PRIORITY_QUEUE_URL"
+        valueFrom = "${aws_secretsmanager_secret.sqs.arn}:priority_queue_url::"
+      }
+    ]
+    
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        "awslogs-group"         = aws_cloudwatch_log_group.worker.name
+        "awslogs-region"        = var.aws_region
+        "awslogs-stream-prefix" = "ecs"
+      }
+    }
+  }])
+  
+  tags = {
+    Name = "job-processing-worker-task"
+  }
+}
+```
+
+## Step 5: Create ECS Services
+
+### API Service
+
+```hcl
+# infrastructure/ecs-api-service.tf
+
+resource "aws_ecs_service" "api" {
+  name            = "job-processing-api"
+  cluster         = aws_ecs_cluster.main.id
+  task_definition = aws_ecs_task_definition.api.arn
+  desired_count   = 2
+  launch_type     = "FARGATE"
+  
+  network_configuration {
+    subnets          = aws_subnet.private[*].id
+    security_groups  = [aws_security_group.api.id]
+    assign_public_ip = false
+  }
+  
+  load_balancer {
+    target_group_arn = aws_lb_target_group.api.arn
+    container_name   = "api"
+    container_port   = 8000
+  }
+  
+  health_check_grace_period_seconds = 60
+  
+  deployment_configuration {
+    maximum_percent         = 200
+    minimum_healthy_percent = 100
+  }
+  
+  depends_on = [
+    aws_lb_listener.api,
+    aws_iam_role_policy.ecs_execution
+  ]
+  
+  tags = {
+    Name = "job-processing-api-service"
+  }
+}
+```
+
+### Worker Service
+
+```hcl
+# infrastructure/ecs-worker-service.tf
+
+resource "aws_ecs_service" "worker" {
+  name            = "job-processing-worker"
+  cluster         = aws_ecs_cluster.main.id
+  task_definition = aws_ecs_task_definition.worker.arn
+  desired_count   = 5
+  launch_type      = "FARGATE"
+  
+  network_configuration {
+    subnets          = aws_subnet.private[*].id
+    security_groups  = [aws_security_group.worker.id]
+    assign_public_ip = false
+  }
+  
+  deployment_configuration {
+    maximum_percent         = 200
+    minimum_healthy_percent = 50
+  }
+  
+  tags = {
+    Name = "job-processing-worker-service"
+  }
+}
+
+# Auto Scaling
+resource "aws_appautoscaling_target" "worker" {
+  max_capacity       = 20
+  min_capacity       = 3
+  resource_id        = "service/${aws_ecs_cluster.main.name}/${aws_ecs_service.worker.name}"
+  scalable_dimension = "ecs:service:DesiredCount"
+  service_namespace  = "ecs"
+}
+
+resource "aws_appautoscaling_policy" "worker_cpu" {
+  name               = "worker-cpu-autoscaling"
+  policy_type        = "TargetTrackingScaling"
+  resource_id        = aws_appautoscaling_target.worker.resource_id
+  scalable_dimension = aws_appautoscaling_target.worker.scalable_dimension
+  service_namespace  = aws_appautoscaling_target.worker.service_namespace
+  
+  target_tracking_scaling_policy_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+    }
+    target_value = 70.0
+  }
+}
+```
+
+## Step 6: Create Application Load Balancer
+
+### ALB Configuration
+
+```hcl
+# infrastructure/alb.tf
+
+# Application Load Balancer
+resource "aws_lb" "main" {
+  name               = "job-processing-alb"
+  internal           = false
+  load_balancer_type = "application"
+  security_groups    = [aws_security_group.alb.id]
+  subnets            = aws_subnet.public[*].id
+  
+  enable_deletion_protection = false
+  
+  tags = {
+    Name = "job-processing-alb"
+  }
+}
+
+# Target Group
+resource "aws_lb_target_group" "api" {
+  name     = "job-processing-api-tg"
+  port     = 8000
+  protocol = "HTTP"
+  vpc_id   = aws_vpc.main.id
+  target_type = "ip"
+  
+  health_check {
+    enabled             = true
+    healthy_threshold   = 2
+    unhealthy_threshold = 2
+    timeout             = 5
+    interval            = 30
+    path                = "/health"
+    matcher             = "200"
+  }
+  
+  tags = {
+    Name = "job-processing-api-tg"
+  }
+}
+
+# HTTP Listener
+resource "aws_lb_listener" "api" {
+  load_balancer_arn = aws_lb.main.arn
+  port              = "80"
+  protocol          = "HTTP"
+  
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+}
+
+# HTTPS Listener (requires ACM certificate)
+resource "aws_lb_listener" "api_https" {
+  load_balancer_arn = aws_lb.main.arn
+  port              = "443"
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS-1-2-2017-01"
+  certificate_arn   = aws_acm_certificate.api.arn
+  
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.api.arn
+  }
+}
+
+# Output ALB DNS
+output "alb_dns_name" {
+  value = aws_lb.main.dns_name
+}
+```
+
+## Step 7: Deploy Services
+
+### Deploy via AWS CLI
+
+```bash
+# Update service to force new deployment
+aws ecs update-service \
+  --cluster job-processing \
+  --service job-processing-api \
+  --force-new-deployment
+
+# Check service status
+aws ecs describe-services \
+  --cluster job-processing \
+  --services job-processing-api
+```
+
+### Deploy via Terraform
+
+```bash
+terraform apply
+```
+
+## Monitoring
+
+### View Logs
+
+```bash
+# API logs
+aws logs tail /ecs/job-processing-api --follow
+
+# Worker logs
+aws logs tail /ecs/job-processing-worker --follow
+```
+
+### Check Service Status
+
+```bash
+aws ecs describe-services \
+  --cluster job-processing \
+  --services job-processing-api job-processing-worker
+```
+
+## Troubleshooting
+
+### Issue: Tasks not starting
+
+**Solutions:**
+- Check IAM roles and permissions
+- Verify security groups allow traffic
+- Check CloudWatch logs for errors
+- Verify Secrets Manager access
+
+### Issue: Health checks failing
+
+**Solutions:**
+- Verify health check endpoint (`/health`)
+- Check security group rules
+- Verify container port matches task definition
+
+### Issue: Cannot connect to RDS/Redis
+
+**Solutions:**
+- Verify security groups allow traffic
+- Check VPC and subnet configuration
+- Verify credentials in Secrets Manager
+
+## Next Steps
+
+1. **Configure Security**: [Security & IAM](06-aws-security-iam.mdc)
+2. **Set up Monitoring**: [Monitoring](07-aws-monitoring-logging.mdc)
+3. **Set up CI/CD**: [CI/CD](08-aws-cicd.mdc)

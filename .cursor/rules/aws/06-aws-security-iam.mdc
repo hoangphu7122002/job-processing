@@ -1,0 +1,384 @@
+---
+description: IAM roles, policies, security groups, and security best practices for AWS deployment
+globs: ["**/iam/**", "**/security*", "**/secrets*"]
+---
+
+# AWS Security & IAM
+
+> **Related Files:**
+> - Infrastructure: [Infrastructure Setup](01-aws-infrastructure-setup.mdc)
+> - Deployment: [Container Deployment](05-aws-container-deployment.mdc)
+
+## Overview
+
+This guide covers IAM roles, policies, security groups, and security best practices for the AWS deployment.
+
+## IAM Roles
+
+### ECS Task Execution Role
+
+**Purpose**: Allows ECS to pull images, write logs, and access Secrets Manager.
+
+```hcl
+# infrastructure/iam-execution-role.tf
+
+resource "aws_iam_role" "ecs_execution" {
+  name = "ecs-task-execution-role"
+  
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Principal = {
+        Service = "ecs-tasks.amazonaws.com"
+      }
+      Action = "sts:AssumeRole"
+    }]
+  })
+  
+  tags = {
+    Name = "ecs-task-execution-role"
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_execution" {
+  role       = aws_iam_role.ecs_execution.name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+# Additional policy for Secrets Manager
+resource "aws_iam_role_policy" "ecs_execution_secrets" {
+  name = "ecs-execution-secrets"
+  role = aws_iam_role.ecs_execution.id
+  
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:DescribeSecret"
+      ]
+      Resource = [
+        aws_secretsmanager_secret.database.arn,
+        aws_secretsmanager_secret.redis.arn,
+        aws_secretsmanager_secret.sqs.arn
+      ]
+    }]
+  })
+}
+```
+
+### ECS Task Role - API
+
+**Purpose**: Allows API tasks to access AWS services.
+
+```hcl
+# infrastructure/iam-api-task-role.tf
+
+resource "aws_iam_role" "ecs_task_api" {
+  name = "ecs-task-api-role"
+  
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Principal = {
+        Service = "ecs-tasks.amazonaws.com"
+      }
+      Action = "sts:AssumeRole"
+    }]
+  })
+  
+  tags = {
+    Name = "ecs-task-api-role"
+  }
+}
+
+resource "aws_iam_role_policy" "ecs_task_api" {
+  name = "ecs-task-api-policy"
+  role = aws_iam_role.ecs_task_api.id
+  
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "sqs:SendMessage",
+          "sqs:GetQueueAttributes",
+          "sqs:GetQueueUrl"
+        ]
+        Resource = [
+          aws_sqs_queue.default.arn,
+          aws_sqs_queue.priority.arn
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "secretsmanager:GetSecretValue"
+        ]
+        Resource = [
+          aws_secretsmanager_secret.database.arn,
+          aws_secretsmanager_secret.redis.arn
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ]
+        Resource = "${aws_cloudwatch_log_group.api.arn}:*"
+      }
+    ]
+  })
+}
+```
+
+### ECS Task Role - Worker
+
+**Purpose**: Allows Worker tasks to access AWS services.
+
+```hcl
+# infrastructure/iam-worker-task-role.tf
+
+resource "aws_iam_role" "ecs_task_worker" {
+  name = "ecs-task-worker-role"
+  
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Principal = {
+        Service = "ecs-tasks.amazonaws.com"
+      }
+      Action = "sts:AssumeRole"
+    }]
+  })
+  
+  tags = {
+    Name = "ecs-task-worker-role"
+  }
+}
+
+resource "aws_iam_role_policy" "ecs_task_worker" {
+  name = "ecs-task-worker-policy"
+  role = aws_iam_role.ecs_task_worker.id
+  
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "sqs:ReceiveMessage",
+          "sqs:DeleteMessage",
+          "sqs:GetQueueAttributes",
+          "sqs:GetQueueUrl",
+          "sqs:ChangeMessageVisibility"
+        ]
+        Resource = [
+          aws_sqs_queue.default.arn,
+          aws_sqs_queue.priority.arn
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "secretsmanager:GetSecretValue"
+        ]
+        Resource = [
+          aws_secretsmanager_secret.database.arn,
+          aws_secretsmanager_secret.redis.arn
+        ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ]
+        Resource = "${aws_cloudwatch_log_group.worker.arn}:*"
+      }
+    ]
+  })
+}
+```
+
+## Security Groups
+
+### Review Security Group Rules
+
+Ensure security groups follow least privilege:
+
+**ALB Security Group:**
+- Inbound: HTTP (80), HTTPS (443) from 0.0.0.0/0
+- Outbound: All traffic
+
+**API Security Group:**
+- Inbound: Port 8000 from ALB security group only
+- Outbound: RDS (5432), Redis (6379), HTTPS (443)
+
+**Worker Security Group:**
+- Inbound: None (no direct access)
+- Outbound: RDS (5432), Redis (6379), HTTPS (443)
+
+**RDS Security Group:**
+- Inbound: Port 5432 from API and Worker security groups only
+- Outbound: None
+
+**Redis Security Group:**
+- Inbound: Port 6379 from API and Worker security groups only
+- Outbound: None
+
+## Secrets Manager
+
+### Rotate Secrets Regularly
+
+```bash
+# Enable automatic rotation for database password
+aws secretsmanager rotate-secret \
+  --secret-id job-processing/database \
+  --rotation-lambda-arn arn:aws:lambda:region:account:function:rotate-db-password
+
+# Enable automatic rotation for Redis password
+aws secretsmanager rotate-secret \
+  --secret-id job-processing/redis \
+  --rotation-lambda-arn arn:aws:lambda:region:account:function:rotate-redis-password
+```
+
+### Access Secrets Securely
+
+**In Application:**
+```python
+# Use IAM roles, not access keys
+# Secrets are injected via environment variables in ECS task definition
+# Application reads from environment, not directly from Secrets Manager
+```
+
+## Network Security
+
+### VPC Endpoints
+
+Use VPC endpoints for private access to AWS services:
+
+```hcl
+# SQS VPC Endpoint
+resource "aws_vpc_endpoint" "sqs" {
+  vpc_id            = aws_vpc.main.id
+  service_name      = "com.amazonaws.${var.aws_region}.sqs"
+  vpc_endpoint_type = "Interface"
+  
+  subnet_ids         = aws_subnet.private[*].id
+  security_group_ids = [aws_security_group.api.id, aws_security_group.worker.id]
+  
+  private_dns_enabled = true
+}
+
+# Secrets Manager VPC Endpoint
+resource "aws_vpc_endpoint" "secretsmanager" {
+  vpc_id            = aws_vpc.main.id
+  service_name      = "com.amazonaws.${var.aws_region}.secretsmanager"
+  vpc_endpoint_type = "Interface"
+  
+  subnet_ids         = aws_subnet.private[*].id
+  security_group_ids = [aws_security_group.api.id, aws_security_group.worker.id]
+  
+  private_dns_enabled = true
+}
+```
+
+## Encryption
+
+### Enable Encryption Everywhere
+
+**RDS:**
+- Encryption at rest: Enabled
+- Encryption in transit: SSL/TLS
+
+**ElastiCache:**
+- Encryption at rest: Enabled
+- Encryption in transit: Enabled (transit encryption)
+
+**SQS:**
+- Server-side encryption: Enabled
+- KMS encryption: Recommended
+
+**ECS:**
+- ECR images: Encrypted
+- EBS volumes: Encrypted
+
+## Access Control
+
+### Use IAM Roles, Not Access Keys
+
+**Best Practice:**
+- ECS tasks use IAM roles (task roles)
+- No access keys stored in environment variables
+- IAM roles automatically rotated
+
+**Avoid:**
+```bash
+# DON'T DO THIS
+AWS_ACCESS_KEY_ID=xxx
+AWS_SECRET_ACCESS_KEY=yyy
+```
+
+**Do This Instead:**
+```hcl
+# Use IAM roles in task definition
+task_role_arn = aws_iam_role.ecs_task_api.arn
+```
+
+## Security Best Practices Checklist
+
+- [ ] Use IAM roles instead of access keys
+- [ ] Enable encryption at rest for all services
+- [ ] Enable encryption in transit (SSL/TLS)
+- [ ] Use security groups with least privilege
+- [ ] Store secrets in Secrets Manager
+- [ ] Enable VPC endpoints for private access
+- [ ] Enable CloudTrail for audit logging
+- [ ] Enable GuardDuty for threat detection
+- [ ] Regular security audits
+- [ ] Rotate secrets regularly
+- [ ] Use Multi-Factor Authentication (MFA)
+- [ ] Enable AWS Config for compliance
+
+## Compliance
+
+### Enable CloudTrail
+
+```hcl
+resource "aws_cloudtrail" "main" {
+  name           = "job-processing-trail"
+  s3_bucket_name = aws_s3_bucket.cloudtrail.id
+  
+  include_global_service_events = true
+  is_multi_region_trail        = true
+  
+  event_selector {
+    read_write_type                 = "All"
+    include_management_events      = true
+    
+    data_resource {
+      type   = "AWS::S3::Object"
+      values = ["arn:aws:s3:::*/*"]
+    }
+  }
+}
+```
+
+### Enable GuardDuty
+
+```bash
+aws guardduty create-detector --enable
+```
+
+## Next Steps
+
+1. **Set up Monitoring**: [Monitoring](07-aws-monitoring-logging.mdc)
+2. **Set up CI/CD**: [CI/CD](08-aws-cicd.mdc)
+3. **Execute Migration**: [Migration Execution](09-aws-migration-execution.mdc)

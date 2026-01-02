@@ -1,0 +1,276 @@
+---
+description: AWS migration overview, phases, and high-level architecture for migrating from Docker Compose to full AWS services
+globs: ["**/aws/**", "**/*migration*", "**/infrastructure/**"]
+---
+
+# AWS Migration Overview
+
+> **Related Files:**
+> - Infrastructure: [Infrastructure Setup](01-aws-infrastructure-setup.mdc) | [Database Services](02-aws-database-services.mdc) | [Cache Services](03-aws-cache-services.mdc)
+> - Application: [Configuration](04-aws-configuration.mdc) | [Container Deployment](05-aws-container-deployment.mdc)
+> - Operations: [Security & IAM](06-aws-security-iam.mdc) | [Monitoring](07-aws-monitoring-logging.mdc) | [CI/CD](08-aws-cicd.mdc)
+
+## Current State (Docker Compose)
+
+**Services:**
+- PostgreSQL (Docker container)
+- Redis (Docker container)
+- LocalStack (SQS emulation)
+- API (FastAPI container)
+- Worker (Python container)
+
+**Configuration:**
+- Environment variables in `docker-compose.yml`
+- Local development focus
+- Single-node deployment
+
+## Target State (AWS)
+
+**AWS Services:**
+- **RDS PostgreSQL** - Managed database (Multi-AZ for HA)
+- **ElastiCache Redis** - Managed Redis cluster
+- **SQS** - Native AWS SQS queues
+- **ECS/EKS** - Container orchestration
+- **ALB** - Application Load Balancer
+- **VPC** - Network isolation
+- **IAM** - Security and access control
+- **CloudWatch** - Monitoring and logging
+- **Secrets Manager** - Secure credential storage
+
+## Migration Phases
+
+### Phase 1: Infrastructure Setup
+- VPC and networking
+- RDS PostgreSQL
+- ElastiCache Redis
+- SQS queues
+
+**See**: [Infrastructure Setup](01-aws-infrastructure-setup.mdc)
+
+### Phase 2: Application Configuration
+- Update configuration files
+- Remove LocalStack-specific code
+- Set up Secrets Manager
+
+**See**: [Configuration](04-aws-configuration.mdc)
+
+### Phase 3: Container Deployment
+- ECR repositories
+- ECS cluster and services
+- Application Load Balancer
+
+**See**: [Container Deployment](05-aws-container-deployment.mdc)
+
+### Phase 4: Security & IAM
+- IAM roles and policies
+- Security groups
+- Network ACLs
+
+**See**: [Security & IAM](06-aws-security-iam.mdc)
+
+### Phase 5: Monitoring & Logging
+- CloudWatch logs
+- Metrics and alarms
+- Dashboards
+
+**See**: [Monitoring](07-aws-monitoring-logging.mdc)
+
+### Phase 6: Database Migration
+- Schema migration
+- Data migration (if needed)
+- Verification
+
+**See**: [Database Services](02-aws-database-services.mdc)
+
+### Phase 7: Testing & Validation
+- Infrastructure testing
+- Load testing
+- End-to-end testing
+
+### Phase 8: CI/CD Pipeline
+- Build pipeline
+- Deployment automation
+- Rollback procedures
+
+**See**: [CI/CD](08-aws-cicd.mdc)
+
+### Phase 9: Migration Execution
+- Deployment
+- Traffic migration
+- Monitoring
+- Rollback plan
+
+**See**: [Migration Execution](09-aws-migration-execution.mdc)
+
+## Architecture Comparison
+
+### Docker Compose Architecture
+
+```mermaid
+graph TB
+    subgraph Docker["Docker Compose"]
+        API[API Container<br/>Port 8000]
+        Worker[Worker Container]
+        Postgres[(PostgreSQL<br/>Container)]
+        Redis[(Redis<br/>Container)]
+        LocalStack[LocalStack<br/>SQS Emulation]
+    end
+    
+    API --> Postgres
+    API --> Redis
+    API --> LocalStack
+    Worker --> Postgres
+    Worker --> Redis
+    Worker --> LocalStack
+```
+
+### AWS Architecture
+
+```mermaid
+graph TB
+    subgraph Internet["Internet"]
+        Users[Users]
+    end
+    
+    subgraph AWS["AWS Cloud"]
+        subgraph VPC["VPC (10.0.0.0/16)"]
+            subgraph PublicSubnet["Public Subnets"]
+                ALB[Application Load Balancer]
+            end
+            
+            subgraph PrivateSubnet["Private Subnets"]
+                subgraph ECS["ECS Fargate"]
+                    API1[API Task 1]
+                    API2[API Task 2]
+                    Worker1[Worker Task 1]
+                    Worker2[Worker Task 2]
+                    WorkerN[Worker Task N]
+                end
+            end
+            
+            subgraph DataSubnet["Data Subnets"]
+                RDS[(RDS PostgreSQL<br/>Multi-AZ)]
+                Redis[(ElastiCache Redis<br/>Multi-AZ)]
+            end
+        end
+        
+        subgraph ManagedServices["AWS Managed Services"]
+            SQS[SQS Queues]
+            Secrets[Secrets Manager]
+            CloudWatch[CloudWatch]
+        end
+    end
+    
+    Users --> ALB
+    ALB --> API1
+    ALB --> API2
+    
+    API1 --> RDS
+    API1 --> Redis
+    API1 --> SQS
+    API2 --> RDS
+    API2 --> Redis
+    API2 --> SQS
+    
+    Worker1 --> SQS
+    Worker1 --> RDS
+    Worker1 --> Redis
+    Worker2 --> SQS
+    Worker2 --> RDS
+    Worker2 --> Redis
+    
+    API1 -.->|Read Secrets| Secrets
+    Worker1 -.->|Read Secrets| Secrets
+    API1 -.->|Logs/Metrics| CloudWatch
+    Worker1 -.->|Logs/Metrics| CloudWatch
+```
+
+## Cost Estimation
+
+**Monthly Costs (Approximate):**
+
+- **RDS PostgreSQL** (db.t3.medium, Multi-AZ): ~$150-200/month
+- **ElastiCache Redis** (cache.t3.medium, Multi-AZ): ~$50-75/month
+- **SQS**: ~$0.40 per million requests (negligible for small scale)
+- **ECS Fargate**: ~$0.04/vCPU-hour + $0.004/GB-hour
+  - API (2 tasks, 0.5 vCPU, 1GB): ~$60/month
+  - Worker (5 tasks, 1 vCPU, 2GB): ~$150/month
+- **ALB**: ~$20/month + data transfer
+- **CloudWatch**: ~$10-20/month
+- **Data Transfer**: ~$10-50/month
+
+**Total**: ~$450-600/month for small to medium scale
+
+## Prerequisites
+
+Before starting migration:
+
+1. **AWS Account**
+   - Active AWS account
+   - Billing alerts configured
+   - IAM user with admin access (for initial setup)
+
+2. **Tools**
+   - AWS CLI installed and configured
+   - Terraform or AWS CDK (for Infrastructure as Code)
+   - Docker (for building images)
+   - kubectl (if using EKS)
+
+3. **Knowledge**
+   - Understanding of AWS services (VPC, RDS, ECS, etc.)
+   - Infrastructure as Code concepts
+   - Container orchestration basics
+
+## Migration Strategy
+
+### Option 1: Big Bang Migration
+- Deploy everything at once
+- Full cutover
+- **Pros**: Faster, simpler
+- **Cons**: Higher risk, harder rollback
+
+### Option 2: Gradual Migration (Recommended)
+- Deploy AWS infrastructure alongside Docker Compose
+- Gradually migrate traffic
+- **Pros**: Lower risk, easier rollback
+- **Cons**: More complex, temporary dual infrastructure
+
+### Option 3: Blue-Green Deployment
+- Run both environments in parallel
+- Switch traffic when ready
+- **Pros**: Zero downtime, easy rollback
+- **Cons**: Higher cost during migration
+
+## Success Criteria
+
+Migration is successful when:
+
+- [ ] All services running on AWS
+- [ ] API responding correctly via ALB
+- [ ] Workers processing jobs from SQS
+- [ ] Database queries working
+- [ ] Redis caching working
+- [ ] Monitoring and alerts configured
+- [ ] Costs within budget
+- [ ] Performance meets requirements
+- [ ] Team trained on AWS services
+
+## Next Steps
+
+1. **Read Infrastructure Setup**: [01-aws-infrastructure-setup.mdc](01-aws-infrastructure-setup.mdc)
+2. **Set up AWS Account**: Configure CLI and IAM
+3. **Create VPC**: Follow networking guide
+4. **Deploy Services**: Follow service-specific guides
+5. **Test Thoroughly**: Before migrating production traffic
+
+## Related Documentation
+
+- [Infrastructure Setup](01-aws-infrastructure-setup.mdc) - VPC, networking, security groups
+- [Database Services](02-aws-database-services.mdc) - RDS PostgreSQL setup
+- [Cache Services](03-aws-cache-services.mdc) - ElastiCache Redis setup
+- [Configuration](04-aws-configuration.mdc) - Application configuration updates
+- [Container Deployment](05-aws-container-deployment.mdc) - ECS/EKS deployment
+- [Security & IAM](06-aws-security-iam.mdc) - IAM roles and security
+- [Monitoring](07-aws-monitoring-logging.mdc) - CloudWatch setup
+- [CI/CD](08-aws-cicd.mdc) - CI/CD pipeline
+- [Migration Execution](09-aws-migration-execution.mdc) - Step-by-step migration

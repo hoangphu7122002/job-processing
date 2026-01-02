@@ -1,0 +1,492 @@
+---
+description: ElastiCache Redis setup, configuration, and integration for distributed locking and caching
+globs: ["**/redis*", "**/elasticache*", "**/cache*"]
+---
+
+# AWS Cache Services - ElastiCache Redis
+
+> **Related Files:**
+> - Infrastructure: [Infrastructure Setup](01-aws-infrastructure-setup.mdc)
+> - Configuration: [Configuration](04-aws-configuration.mdc)
+> - Locking: [Redis Locking](../07-redis-locking.mdc)
+
+## Overview
+
+This guide covers setting up Amazon ElastiCache Redis for distributed locking, deduplication, and caching in the job processing system.
+
+## Prerequisites
+
+- VPC and subnets created
+- Security groups configured
+- Redis subnet group created
+
+## Step 1: Create Redis Subnet Group
+
+### Purpose
+ElastiCache requires a subnet group spanning at least 2 AZs.
+
+### Terraform Example
+
+```hcl
+# infrastructure/redis.tf
+
+# Redis Subnet Group
+resource "aws_elasticache_subnet_group" "main" {
+  name       = "job-processing-redis-subnet-group"
+  subnet_ids = aws_subnet.data[*].id
+  
+  tags = {
+    Name = "job-processing-redis-subnet-group"
+  }
+}
+```
+
+## Step 2: Create Parameter Group (Optional)
+
+### Purpose
+Customize Redis configuration parameters.
+
+### Terraform Example
+
+```hcl
+# Redis Parameter Group
+resource "aws_elasticache_parameter_group" "redis" {
+  family = "redis7"
+  name   = "job-processing-redis-params"
+  
+  parameter {
+    name  = "maxmemory-policy"
+    value = "allkeys-lru"
+  }
+  
+  parameter {
+    name  = "timeout"
+    value = "300"
+  }
+  
+  tags = {
+    Name = "job-processing-redis-params"
+  }
+}
+```
+
+## Step 3: Create ElastiCache Redis Cluster
+
+### Configuration Options
+
+**Option 1: Single Node (Development/Testing)**
+- Simple setup
+- Lower cost
+- No automatic failover
+
+**Option 2: Replication Group with Multi-AZ (Production)**
+- Automatic failover
+- High availability
+- Recommended for production
+
+### Terraform Example (Replication Group)
+
+```hcl
+# ElastiCache Replication Group (Multi-AZ)
+resource "aws_elasticache_replication_group" "redis" {
+  replication_group_id       = "job-processing-redis"
+  description                = "Redis cluster for job processing"
+  
+  engine                     = "redis"
+  engine_version             = "7.0"
+  node_type                  = "cache.t3.medium"
+  num_cache_clusters         = 2  # Primary + 1 replica
+  
+  port                       = 6379
+  parameter_group_name       = aws_elasticache_parameter_group.redis.name
+  
+  subnet_group_name          = aws_elasticache_subnet_group.main.name
+  security_group_ids         = [aws_security_group.redis.id]
+  
+  # Multi-AZ and automatic failover
+  automatic_failover_enabled = true
+  multi_az_enabled          = true
+  
+  # Encryption
+  at_rest_encryption_enabled = true
+  transit_encryption_enabled = true
+  auth_token                 = var.redis_password  # From Secrets Manager
+  
+  # Snapshot configuration
+  snapshot_retention_limit   = 5
+  snapshot_window           = "03:00-05:00"
+  
+  # Maintenance
+  maintenance_window         = "mon:05:00-mon:06:00"
+  
+  # Log delivery (optional)
+  log_delivery_configuration {
+    destination      = aws_cloudwatch_log_group.redis.name
+    destination_type = "cloudwatch-logs"
+    log_format       = "json"
+    log_type         = "slow-log"
+  }
+  
+  tags = {
+    Name = "job-processing-redis"
+    Environment = "production"
+  }
+}
+
+# Output endpoints
+output "redis_primary_endpoint" {
+  value = aws_elasticache_replication_group.redis.primary_endpoint_address
+}
+
+output "redis_reader_endpoint" {
+  value = aws_elasticache_replication_group.redis.reader_endpoint_address
+}
+```
+
+### AWS CLI Example
+
+```bash
+aws elasticache create-replication-group \
+  --replication-group-id job-processing-redis \
+  --description "Redis for job processing" \
+  --engine redis \
+  --engine-version 7.0 \
+  --cache-node-type cache.t3.medium \
+  --num-cache-clusters 2 \
+  --cache-subnet-group-name job-processing-redis-subnet-group \
+  --security-group-ids sg-xxx \
+  --automatic-failover-enabled \
+  --multi-az-enabled \
+  --at-rest-encryption-enabled \
+  --transit-encryption-enabled \
+  --auth-token <password>
+```
+
+## Step 4: Store Credentials in Secrets Manager
+
+### Create Secret
+
+```hcl
+# infrastructure/secrets.tf
+resource "aws_secretsmanager_secret" "redis" {
+  name = "job-processing/redis"
+  
+  tags = {
+    Name = "job-processing-redis-secret"
+  }
+}
+
+resource "aws_secretsmanager_secret_version" "redis" {
+  secret_id = aws_secretsmanager_secret.redis.id
+  secret_string = jsonencode({
+    host     = aws_elasticache_replication_group.redis.primary_endpoint_address
+    port     = aws_elasticache_replication_group.redis.port
+    password = var.redis_password
+    reader_endpoint = aws_elasticache_replication_group.redis.reader_endpoint_address
+  })
+}
+```
+
+## Step 5: Update Application Configuration
+
+### Update Redis Client
+
+**`utils/redis_client.py`:**
+```python
+import os
+import redis
+import boto3
+import json
+from config.settings import settings
+
+def get_redis_secret():
+    """Get Redis credentials from Secrets Manager"""
+    if os.getenv("ENVIRONMENT") == "production":
+        client = boto3.client('secretsmanager', region_name=os.getenv("AWS_REGION", "us-east-1"))
+        response = client.get_secret_value(SecretId='job-processing/redis')
+        return json.loads(response['SecretString'])
+    return None
+
+def get_redis_client_sync(namespace: str = None):
+    """Get synchronous Redis client (optionally with namespace)"""
+    if os.getenv("ENVIRONMENT") == "production":
+        secret = get_redis_secret()
+        client = redis.Redis(
+            host=secret['host'],
+            port=secret['port'],
+            password=secret['password'],
+            ssl=True,  # For transit encryption
+            ssl_cert_reqs=None,
+            decode_responses=True
+        )
+    else:
+        # Local development
+        client = redis.Redis(
+            host=settings.redis.host,
+            port=settings.redis.port,
+            password=settings.redis.password if settings.redis.password else None,
+            db=settings.redis.db,
+            decode_responses=True
+        )
+    
+    if namespace:
+        from utils.redis_client import NamespacedRedisClient
+        return NamespacedRedisClient(client, namespace)
+    return client
+```
+
+### Update Settings
+
+**`config/settings.py`:**
+```python
+@dataclass
+class RedisConfig:
+    """Redis configuration"""
+    host: str = os.getenv("REDIS_HOST", "localhost")
+    port: int = int(os.getenv("REDIS_PORT", "6379"))
+    password: str = os.getenv("REDIS_PASSWORD", "")
+    db: int = int(os.getenv("REDIS_DB", "0"))
+    ssl: bool = os.getenv("REDIS_SSL", "false").lower() == "true"  # For ElastiCache
+```
+
+## Step 6: Connection Pooling
+
+### Recommended Configuration
+
+For high-throughput applications, use connection pooling:
+
+```python
+# utils/redis_pool.py
+import redis
+from redis.connection import ConnectionPool
+
+class RedisPoolManager:
+    """Manages Redis connection pools"""
+    
+    def __init__(self):
+        self._pools = {}
+    
+    def get_pool(self, host, port, password, ssl=False):
+        """Get or create connection pool"""
+        key = f"{host}:{port}"
+        if key not in self._pools:
+            self._pools[key] = ConnectionPool(
+                host=host,
+                port=port,
+                password=password,
+                ssl=ssl,
+                max_connections=50,
+                decode_responses=True
+            )
+        return self._pools[key]
+
+pool_manager = RedisPoolManager()
+
+def get_redis_client_from_pool():
+    """Get Redis client from connection pool"""
+    secret = get_redis_secret()
+    pool = pool_manager.get_pool(
+        secret['host'],
+        secret['port'],
+        secret['password'],
+        ssl=True
+    )
+    return redis.Redis(connection_pool=pool)
+```
+
+## Step 7: CloudWatch Logs (Optional)
+
+### Enable Slow Log
+
+```hcl
+# CloudWatch Log Group for Redis
+resource "aws_cloudwatch_log_group" "redis" {
+  name              = "/aws/elasticache/redis/job-processing"
+  retention_in_days = 7
+  
+  tags = {
+    Name = "job-processing-redis-logs"
+  }
+}
+
+# IAM Role for ElastiCache to write logs
+resource "aws_iam_role" "elasticache_logs" {
+  name = "elasticache-logs-role"
+  
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Principal = {
+        Service = "elasticache.amazonaws.com"
+      }
+      Action = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "elasticache_logs" {
+  role = aws_iam_role.elasticache_logs.id
+  
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ]
+      Resource = "${aws_cloudwatch_log_group.redis.arn}:*"
+    }]
+  })
+}
+```
+
+## Monitoring
+
+### Key Metrics
+
+Monitor these CloudWatch metrics:
+
+- **CPUUtilization**: Should be < 80%
+- **MemoryUtilization**: Should be < 85%
+- **NetworkBytesIn/Out**: Monitor traffic
+- **Evictions**: Should be low (indicates memory pressure)
+- **ReplicationLag**: Should be < 1 second (for replication groups)
+
+### CloudWatch Alarms
+
+```hcl
+# High CPU alarm
+resource "aws_cloudwatch_metric_alarm" "redis_cpu" {
+  alarm_name          = "job-processing-redis-high-cpu"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/ElastiCache"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 80
+  alarm_description   = "Redis CPU utilization is high"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  
+  dimensions = {
+    ReplicationGroupId = aws_elasticache_replication_group.redis.id
+  }
+}
+
+# High memory alarm
+resource "aws_cloudwatch_metric_alarm" "redis_memory" {
+  alarm_name          = "job-processing-redis-high-memory"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "DatabaseMemoryUsagePercentage"
+  namespace           = "AWS/ElastiCache"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 85
+  alarm_description   = "Redis memory utilization is high"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  
+  dimensions = {
+    ReplicationGroupId = aws_elasticache_replication_group.redis.id
+  }
+}
+```
+
+## Scaling
+
+### Vertical Scaling (Node Size)
+
+```bash
+# Modify node type
+aws elasticache modify-replication-group \
+  --replication-group-id job-processing-redis \
+  --cache-node-type cache.t3.large \
+  --apply-immediately
+```
+
+### Horizontal Scaling (Add Replicas)
+
+```bash
+# Increase number of cache clusters
+aws elasticache modify-replication-group \
+  --replication-group-id job-processing-redis \
+  --num-cache-clusters 3 \
+  --apply-immediately
+```
+
+### Cluster Mode (For Large Scale)
+
+For very large workloads, consider Redis Cluster Mode:
+
+```hcl
+resource "aws_elasticache_replication_group" "redis_cluster" {
+  replication_group_id       = "job-processing-redis-cluster"
+  description                = "Redis cluster mode"
+  
+  engine                     = "redis"
+  engine_version             = "7.0"
+  node_type                  = "cache.t3.medium"
+  num_node_groups            = 3  # Shards
+  replicas_per_node_group    = 1  # Replicas per shard
+  
+  parameter_group_name       = "default.redis7.cluster.on"
+  
+  # ... other configuration
+}
+```
+
+## Cost Optimization
+
+### Right-Sizing
+
+- Monitor CPU and memory utilization
+- Scale down if consistently < 30% utilization
+- Use smaller node types for development
+
+### Reserved Nodes
+
+- Purchase reserved nodes for predictable workloads
+- Can save up to 55% compared to on-demand
+
+## Security Best Practices
+
+1. **Encryption**: Enable encryption at rest and in transit
+2. **Auth Token**: Use strong passwords, rotate regularly
+3. **Network**: Use private subnets, security groups
+4. **Access**: Restrict access to application security groups only
+5. **Secrets**: Store credentials in Secrets Manager
+
+## Troubleshooting
+
+### Issue: Cannot connect to Redis
+
+**Solutions:**
+- Verify security group allows inbound from application
+- Check VPC and subnet configuration
+- Verify auth token in Secrets Manager
+- Check SSL/TLS settings match (transit encryption)
+
+### Issue: High memory utilization
+
+**Solutions:**
+- Check for memory leaks in application
+- Scale up node type
+- Review eviction policy
+- Implement key expiration
+
+### Issue: High latency
+
+**Solutions:**
+- Check network connectivity
+- Use reader endpoint for read operations
+- Implement connection pooling
+- Monitor replication lag
+
+## Next Steps
+
+1. **Set up SQS**: See messaging services guide
+2. **Update Configuration**: [Configuration](04-aws-configuration.mdc)
+3. **Deploy Application**: [Container Deployment](05-aws-container-deployment.mdc)
